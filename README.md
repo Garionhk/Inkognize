@@ -127,3 +127,7 @@ closed.
 `.github/workflows/build.yml` builds and tests all three systems on GitHub.
 
 `cargo test` needs no Ollama.
+
+## License
+
+[Apache License 2.0](LICENSE-2.0.txt)
