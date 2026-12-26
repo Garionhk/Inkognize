@@ -4,9 +4,25 @@ Photograph notebook pages. The app files each one in the right notebook, and ask
 sure. Everything is encrypted and stays on your own machines. The full plan is in
 [docs/PLAN.md](docs/PLAN.md).
 
+## Download
+
+| System | File |
+|---|---|
+| Windows 10 and 11 | [Inkognize.exe](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize.exe) |
+| Linux, 64-bit PC | [Inkognize-Linux.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Linux.tar.gz) |
+| Mac, Apple and Intel | [Inkognize-Mac.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Mac.tar.gz) |
+
+The files are not signed, so Windows and macOS warn the first time. On Windows choose **More info →
+Run anyway**. On a Mac, try to open it once, then allow it in System Settings → Privacy & Security.
+[SHA256SUMS.txt](https://github.com/Garionhk/Inkognize/releases/latest/download/SHA256SUMS.txt) has the checksums.
+
 ## Run it
 
-Double-click `Inkognize.exe`. It is one file: nothing to install and no other files needed, except
+Put the file in a folder of its own. On Linux and Mac, unpack it first (`tar -xzf`, or double-click on
+a Mac).
+
+Double-click `Inkognize.exe`, on a Mac `Inkognize`, or run `./Inkognize` in a terminal on Linux. It is
+one file: nothing to install and no other files needed, except
 [Ollama](https://ollama.com) with a vision model for reading (`ollama pull qwen2.5vl:7b`). It opens
 the browser at http://127.0.0.1:7420. Keep its window open; closing it stops the app.
 
