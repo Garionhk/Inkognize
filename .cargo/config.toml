@@ -1,0 +1,7 @@
+# The database takes its cryptography from src/cipher.rs, not from OpenSSL.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=inkognize_sqlcipher_setup"
+
+# Nothing to install next to the program, not even Microsoft's C runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

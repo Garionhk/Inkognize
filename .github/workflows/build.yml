@@ -1,0 +1,66 @@
+# Tests and builds one executable for each system. The files are at the bottom
+# of the run's page, under Artifacts.
+name: Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: copy target/release/inkognize.exe Inkognize.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: Inkognize-Windows, path: Inkognize.exe, if-no-files-found: error }
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # musl: works on every distribution, needs no libraries.
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      # The font is for the PDF export tests.
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools fonts-noto-cjk
+      - run: rustup update stable && rustup default stable && rustup target add $TARGET
+      - run: cargo test --locked --target $TARGET
+      - run: cargo build --release --locked --target $TARGET
+      # tar keeps the permission to run it.
+      - run: |
+          cp target/$TARGET/release/inkognize Inkognize
+          file Inkognize
+          ./Inkognize --help
+          tar -czf Inkognize-Linux.tar.gz Inkognize
+      - uses: actions/upload-artifact@v4
+        with: { name: Inkognize-Linux, path: Inkognize-Linux.tar.gz, if-no-files-found: error }
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      # One file for Apple and Intel processors.
+      - run: |
+          lipo -create -output Inkognize target/{aarch64,x86_64}-apple-darwin/release/inkognize
+          codesign --force --sign - Inkognize
+          lipo -info Inkognize
+          otool -L Inkognize
+          ./Inkognize --help
+          tar -czf Inkognize-Mac.tar.gz Inkognize
+      - uses: actions/upload-artifact@v4
+        with: { name: Inkognize-Mac, path: Inkognize-Mac.tar.gz, if-no-files-found: error }

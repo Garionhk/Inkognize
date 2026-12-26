@@ -1,0 +1,9 @@
+{
+  "name": "Inkognize 墨識",
+  "short_name": "Inkognize",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#e8ecef",
+  "theme_color": "#1b2440",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

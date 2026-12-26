@@ -1,0 +1,16 @@
+# Inkognize settings. Restart the app after a change.
+
+# true  = normal use: minimum password lengths, a second password, a wait after
+#         several wrong passwords, and locking after 30 minutes without use.
+# false = testing: any password, one password box, no waits, no automatic lock.
+#         Do not keep real notes like this. Other devices on your network can
+#         reach the app and guess a short password.
+normal_security = true
+
+# true  = phones and other computers on your network can open the app, encrypted.
+# false = only this computer.
+other_devices = true
+
+# Where backups go. Another drive is best, for example E:\Inkognize backups
+# Empty = the folder "backups" next to the program.
+backup_folder =

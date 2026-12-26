@@ -1,0 +1,989 @@
+//! The HTTP API and the pages of the web app.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock, Weak},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use futures_util::TryStreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_util::io::{ReaderStream, StreamReader};
+use zeroize::Zeroizing;
+
+use crate::{
+    backup,
+    export::{self, Format},
+    code::NotebookCode,
+    config::Config,
+    crypto::{CryptoError, Recovery, VaultFile, hex, random},
+    decide::{reason, reason_with},
+    error::{Error, Result},
+    imaging::{self, Quad},
+    pdf,
+    reader::Ollama,
+    search,
+    digest::Digest,
+    store::{Again, Filed, Filter, Stage, Taken, Vault},
+    worker,
+};
+
+const IDLE: Duration = Duration::from_secs(30 * 60);
+const FREE_ATTEMPTS: u32 = 5;
+const MIN_PASSWORD: usize = 10;
+/// Longer, since it is used rarely and guessed as easily as the first.
+const MIN_SECOND: usize = 16;
+const MAX_UPLOAD: usize = 400 * 1024 * 1024;
+
+pub struct App {
+    dir: PathBuf,
+    config: Config,
+    vault: RwLock<Option<Arc<Vault>>>,
+    /// The last vault. It stays open after locking until a running job ends.
+    closing: Mutex<Weak<Vault>>,
+    sessions: Mutex<HashMap<String, Instant>>,
+    login: Mutex<Login>,
+    backup: Mutex<Backup>,
+}
+
+/// The backup being made, or how the last one ended.
+#[derive(Default, Clone, serde::Serialize)]
+struct Backup {
+    running: bool,
+    done: usize,
+    total: usize,
+    failed: bool,
+    finished: Option<String>,
+}
+
+/// Held while a password is checked, so guesses are never tried in parallel.
+#[derive(Default)]
+struct Login {
+    failed: u32,
+    blocked_until: Option<Instant>,
+}
+
+type Shared = State<Arc<App>>;
+
+impl App {
+    pub fn new(dir: PathBuf, config: Config) -> Arc<Self> {
+        Arc::new(Self { dir, config, vault: RwLock::default(), closing: Mutex::default(), sessions: Mutex::default(), login: Mutex::default(), backup: Mutex::default() })
+    }
+
+    fn vault_path(&self) -> PathBuf {
+        self.dir.join("vault.json")
+    }
+
+    fn backup_folder(&self) -> PathBuf {
+        let beside = || self.dir.parent().unwrap_or(std::path::Path::new("")).join("backups");
+        self.config.backup_folder.clone().unwrap_or_else(beside)
+    }
+
+    fn current(&self) -> Option<Arc<Vault>> {
+        self.vault.read().unwrap().clone()
+    }
+
+    fn start_session(&self) -> String {
+        let token = hex(&random::<32>());
+        self.sessions.lock().unwrap().insert(token.clone(), Instant::now());
+        token
+    }
+
+    /// `active` is false for automatic refreshes, which don't keep a session alive.
+    fn has_session(&self, headers: &HeaderMap, active: bool) -> bool {
+        let Some(token) = session_token(headers) else { return false };
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get_mut(token) {
+            Some(last) if last.elapsed() < IDLE || !self.config.normal_security => {
+                if active {
+                    *last = Instant::now();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop the keys. A photo being processed is finished first.
+    pub fn lock(&self) {
+        self.sessions.lock().unwrap().clear();
+        *self.vault.write().unwrap() = None;
+    }
+
+    fn lock_when_idle(&self) {
+        if !self.config.normal_security {
+            return;
+        }
+        let idle = {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.retain(|_, last| last.elapsed() < IDLE);
+            sessions.is_empty()
+        };
+        if idle && self.current().is_some_and(|v| !v.busy().unwrap_or(false)) {
+            self.lock();
+        }
+    }
+}
+
+/// Clean photos for as long as the program runs.
+pub fn run_cleaner(app: &App) {
+    loop {
+        if !work(app, Stage::Clean) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+}
+
+/// Read codes and file pages for as long as the program runs.
+pub fn run_reader(app: &App) {
+    let mut used: Option<Ollama> = None;
+    let mut last_check = Instant::now();
+    loop {
+        // Asked before the job, since locking may take the vault away meanwhile.
+        let codes = app.current().and_then(|vault| worker::ollama(&vault).ok());
+        let text = app.current().and_then(|vault| worker::text_ollama(&vault).ok());
+        // Filing comes first. Only one model is kept in memory at a time.
+        if work(app, Stage::Read) {
+            swap(&mut used, codes);
+            continue;
+        }
+        if let (Some(vault), Some(text)) = (app.current(), text)
+            && vault.text_waiting().unwrap_or(false)
+        {
+            swap(&mut used, Some(text));
+            if let Some(ollama) = &used {
+                // One page completely before the next, so that times are right.
+                let done = match worker::work_digest(&vault, &|text| ollama.sum_up(text)) {
+                    Ok(false) => worker::work_text(&vault, ollama.model(), &|picture| ollama.read_page(picture)),
+                    other => other,
+                };
+                if done.unwrap_or_else(|e| { eprintln!("text: {e}"); false }) {
+                    continue;
+                }
+            }
+        }
+        if let Some(vault) = app.current()
+            && !vault.busy().unwrap_or(true)
+            && vault.take_learned()
+            && let Err(e) = worker::recheck(&vault)
+        {
+            eprintln!("unsorted pages: {e}");
+        }
+        // Give the graphics memory back to other programs, but not between two
+        // pages of a batch: the next one may still be being cleaned.
+        let more = app.current().is_some_and(|vault| vault.busy().unwrap_or(false));
+        if !more
+            && let Some(ollama) = used.take()
+            && let Err(e) = ollama.unload()
+        {
+            eprintln!("Ollama did not unload its model: {e}");
+        }
+        if last_check.elapsed() > Duration::from_secs(20) {
+            last_check = Instant::now();
+            app.lock_when_idle();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Remember the model in use, and unload the one before if it is another.
+fn swap(used: &mut Option<Ollama>, next: Option<Ollama>) {
+    let Some(next) = next else { return };
+    if let Some(before) = used.replace(next)
+        && used.as_ref().is_some_and(|now| now.model() != before.model())
+        && let Err(e) = before.unload()
+    {
+        eprintln!("Ollama did not unload its model: {e}");
+    }
+}
+
+fn work(app: &App, stage: Stage) -> bool {
+    app.current().is_some_and(|vault| {
+        worker::work(&vault, stage).unwrap_or_else(|e| {
+            eprintln!("queue: {e}");
+            false
+        })
+    })
+}
+
+/// Over HTTP/2, browsers send each cookie in a header of its own. Cookies of
+/// other programs on this computer arrive too, since ports don't separate them.
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    let cookies = headers.get_all(header::COOKIE).iter().filter_map(|h| h.to_str().ok());
+    cookies.flat_map(|h| h.split(';')).find_map(|c| c.trim().strip_prefix("ink="))
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let (status, key) = match &self {
+            Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::Bad(key @ ("locked" | "wrong_password" | "wrong_second" | "wrong_recovery")) => (StatusCode::UNAUTHORIZED, *key),
+            Self::Bad(key) => (StatusCode::BAD_REQUEST, *key),
+            Self::Internal(text) => {
+                eprintln!("request failed: {text}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            }
+        };
+        (status, Json(json!({ "error": key }))).into_response()
+    }
+}
+
+/// Run slow work outside the async threads.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| Error::Internal("a request crashed".into()))?
+}
+
+/// The open vault, for signed-in requests only.
+struct Open(Arc<Vault>);
+
+impl axum::extract::FromRequestParts<Arc<App>> for Open {
+    type Rejection = Error;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, app: &Arc<App>) -> Result<Self> {
+        let active = !parts.headers.contains_key("x-refresh");
+        if !app.has_session(&parts.headers, active) {
+            return Err(Error::Bad("locked"));
+        }
+        app.current().map(Self).ok_or(Error::Bad("locked"))
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(|| page("text/html; charset=utf-8", include_str!("../web/index.html"))))
+        .route("/app.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/app.js"))))
+        .route("/text.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/text.js"))))
+        .route("/camera.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/camera.js"))))
+        .route("/style.css", get(|| page("text/css; charset=utf-8", include_str!("../web/style.css"))))
+        .route("/sw.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/sw.js"))))
+        .route("/icon.svg", get(|| page("image/svg+xml", include_str!("../web/icon.svg"))))
+        .route("/manifest.webmanifest", get(|| page("application/manifest+json", include_str!("../web/manifest.webmanifest"))))
+        .route("/api/state", get(state))
+        .route("/api/setup", post(setup))
+        .route("/api/unlock", post(unlock))
+        .route("/api/recover", post(recover))
+        .route("/api/lock", post(lock))
+        .route("/api/password", post(change_password))
+        .route("/api/second", post(change_second))
+        .route("/api/notebooks", get(notebooks).post(add_notebook))
+        .route("/api/notebooks/{id}", get(notebook_pages).patch(update_notebook))
+        .route("/api/notebooks/{id}/{photo}", put(set_notebook_photo).get(notebook_photo))
+        .route("/api/captures", post(capture))
+        .route("/api/recent", get(recent))
+        .route("/api/retry", post(retry))
+        .route("/api/review", get(review))
+        .route("/api/versions/{id}", get(version))
+        .route("/api/versions/{id}/image/{kind}", get(version_image))
+        .route("/api/versions/{id}/file", post(file_version))
+        .route("/api/versions/{id}/unsort", post(unsort))
+        .route("/api/versions/{id}/discard", post(discard))
+        .route("/api/versions/{id}/confirm", post(confirm))
+        .route("/api/versions/{id}/corners", post(corners))
+        .route("/api/versions/{id}/edges", post(edges))
+        .route("/api/versions/{id}/whole", post(whole))
+        .route("/api/versions/{id}/text", put(set_text))
+        .route("/api/versions/{id}/digest", put(set_digest))
+        .route("/api/versions/{id}/areas", get(areas))
+        .route("/api/read", post(read_again))
+        .route("/api/read/stop", post(stop_reading))
+        .route("/api/search", post(find))
+        .route("/api/versions/{id}/spots", post(spots))
+        .route("/api/export", post(export_pages))
+        .route("/api/backups", get(backups).post(start_backup))
+        .route("/api/backups/{name}", get(download_backup))
+        .route("/api/restore", post(restore))
+        .route("/api/settings", get(settings).post(save_settings))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD))
+        .layer(middleware::from_fn(protect))
+        .with_state(app)
+}
+
+/// The same app for an encrypted listener, so that its cookies are `Secure`.
+pub fn https_router(app: Arc<App>) -> Router {
+    router(app).layer(middleware::map_request(async |mut request: Request| {
+        request.headers_mut().insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        request
+    }))
+}
+
+async fn page(mime: &'static str, body: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body)
+}
+
+/// Headers for every answer, and a check that changes come from our own page.
+async fn protect(request: Request, next: Next) -> Response {
+    // Other sites can't add this header without permission we never give.
+    let safe = matches!(*request.method(), Method::GET | Method::HEAD);
+    if !safe && !request.headers().contains_key("x-inkognize") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let mut set = |name, value| headers.insert(name, HeaderValue::from_static(value));
+    set(
+        "content-security-policy",
+        "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    );
+    set("x-content-type-options", "nosniff");
+    set("referrer-policy", "no-referrer");
+    if api {
+        // Notes must not end up in the browser's cache on disk.
+        set("cache-control", "no-store");
+    }
+    response
+}
+
+// ---- password ----
+
+fn signed_in(app: &App, headers: &HeaderMap, body: Value) -> Response {
+    let token = app.start_session();
+    let secure = headers.get("x-forwarded-proto").is_some_and(|p| p == "https");
+    let cookie = format!("ink={token}; Path=/; HttpOnly; SameSite=Strict{}", if secure { "; Secure" } else { "" });
+    ([(header::SET_COOKIE, cookie)], Json(body)).into_response()
+}
+
+async fn state(State(app): Shared, headers: HeaderMap) -> Result<Json<Value>> {
+    let open = app.current().filter(|_| app.has_session(&headers, !headers.contains_key("x-refresh")));
+    let mut out = match open {
+        Some(vault) => blocking(move || vault.status_json()).await?,
+        None => json!({}),
+    };
+    let ready = app.vault_path().exists();
+    out["ready"] = ready.into();
+    out["recovery"] = json!(if ready { load_vault_file(&app)?.recovery() } else { Recovery::None });
+    out["normal"] = app.config.normal_security.into();
+    out["open"] = out.get("waiting").is_some().into();
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct Password {
+    password: Zeroizing<String>,
+    #[serde(default)]
+    new: Zeroizing<String>,
+    #[serde(default)]
+    second: Zeroizing<String>,
+}
+
+fn check_strength(app: &App, password: &str) -> Result<()> {
+    let least = if app.config.normal_security { MIN_PASSWORD } else { 1 };
+    if password.chars().count() < least { Err(Error::Bad("password_short")) } else { Ok(()) }
+}
+
+fn check_second(app: &App, second: &str, password: &str) -> Result<()> {
+    let least = if app.config.normal_security { MIN_SECOND } else { 1 };
+    if second.chars().count() < least {
+        Err(Error::Bad("second_short"))
+    } else if second == password {
+        Err(Error::Bad("passwords_same"))
+    } else {
+        Ok(())
+    }
+}
+
+async fn setup(State(app): Shared, headers: HeaderMap, Json(body): Json<Password>) -> Result<Response> {
+    blocking(move || {
+        let _one_at_a_time = app.login.lock().unwrap();
+        if app.vault_path().exists() || app.dir.join("inkognize.db").exists() {
+            return Err(Error::Bad("already_set_up"));
+        }
+        check_strength(&app, &body.password)?;
+        // While testing, the second password may be left out.
+        let second = Some(body.second.as_str()).filter(|s| app.config.normal_security || !s.is_empty());
+        if let Some(second) = second {
+            check_second(&app, second, &body.password)?;
+        }
+        std::fs::create_dir_all(&app.dir)?;
+        let (file, keys) = VaultFile::create(&body.password, second)?;
+        // The keys must be safe on disk before anything is encrypted with them.
+        file.save(&app.vault_path())?;
+        open_vault(&app, keys)?;
+        Ok(signed_in(&app, &headers, json!({})))
+    })
+    .await
+}
+
+impl Login {
+    fn check<T>(&mut self, app: &App, wrong: &'static str, attempt: impl FnOnce() -> std::result::Result<T, CryptoError>) -> Result<T> {
+        if self.blocked_until.is_some_and(|t| t > Instant::now()) {
+            return Err(Error::Bad("too_many_attempts"));
+        }
+        match attempt() {
+            Ok(value) => {
+                *self = Self::default();
+                Ok(value)
+            }
+            Err(CryptoError::Decrypt) => {
+                self.failed += 1;
+                if app.config.normal_security && self.failed >= FREE_ATTEMPTS {
+                    // 30 s, 1 min, 2 min ... up to 16 min.
+                    let wait = 30 << (self.failed - FREE_ATTEMPTS).min(5);
+                    self.blocked_until = Some(Instant::now() + Duration::from_secs(wait));
+                }
+                Err(Error::Bad(wrong))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn load_vault_file(app: &App) -> Result<VaultFile> {
+    VaultFile::load(&app.vault_path()).map_err(|e| Error::Internal(format!("vault file: {e}")))
+}
+
+fn open_vault(app: &App, keys: crate::crypto::Keys) -> Result<()> {
+    let mut vault = app.vault.write().unwrap();
+    if vault.is_none() {
+        let mut closing = app.closing.lock().unwrap();
+        // The database allows only one connection, so reuse one still in use.
+        let open = match closing.upgrade() {
+            Some(open) => open,
+            None => Arc::new(Vault::open(&app.dir, keys)?),
+        };
+        *closing = Arc::downgrade(&open);
+        *vault = Some(open);
+    }
+    Ok(())
+}
+
+async fn unlock(State(app): Shared, headers: HeaderMap, Json(body): Json<Password>) -> Result<Response> {
+    blocking(move || {
+        let mut login = app.login.lock().unwrap();
+        let file = load_vault_file(&app)?;
+        let keys = login.check(&app, "wrong_password", || file.unlock(&body.password))?;
+        open_vault(&app, keys)?;
+        Ok(signed_in(&app, &headers, json!({})))
+    })
+    .await
+}
+
+/// Set a new password with the second one, or with an older vault's recovery key.
+async fn recover(State(app): Shared, headers: HeaderMap, Json(body): Json<Password>) -> Result<Response> {
+    blocking(move || {
+        check_strength(&app, &body.new)?;
+        let mut login = app.login.lock().unwrap();
+        let mut file = load_vault_file(&app)?;
+        let wrong = if file.recovery() == Recovery::Key { "wrong_recovery" } else { "wrong_second" };
+        let keys = login.check(&app, wrong, || file.recover(&body.password))?;
+        if body.new == body.password {
+            return Err(Error::Bad("passwords_same"));
+        }
+        file.set_password(&keys, &body.new)?;
+        file.save(&app.vault_path())?;
+        app.sessions.lock().unwrap().clear();
+        open_vault(&app, keys)?;
+        Ok(signed_in(&app, &headers, json!({})))
+    })
+    .await
+}
+
+async fn change_password(State(app): Shared, _open: Open, headers: HeaderMap, Json(body): Json<Password>) -> Result<Response> {
+    blocking(move || {
+        check_strength(&app, &body.new)?;
+        let mut login = app.login.lock().unwrap();
+        let mut file = load_vault_file(&app)?;
+        let keys = login.check(&app, "wrong_password", || file.unlock(&body.password))?;
+        if file.recover(&body.new).is_ok() {
+            return Err(Error::Bad("passwords_same"));
+        }
+        file.set_password(&keys, &body.new)?;
+        file.save(&app.vault_path())?;
+        // Sign out every other device.
+        app.sessions.lock().unwrap().clear();
+        Ok(signed_in(&app, &headers, json!({})))
+    })
+    .await
+}
+
+async fn change_second(State(app): Shared, _open: Open, Json(body): Json<Password>) -> Result<Json<Value>> {
+    blocking(move || {
+        check_second(&app, &body.second, &body.password)?;
+        let mut login = app.login.lock().unwrap();
+        let mut file = load_vault_file(&app)?;
+        let keys = login.check(&app, "wrong_password", || file.unlock(&body.password))?;
+        file.set_second(&keys, &body.second)?;
+        file.save(&app.vault_path())?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn lock(State(app): Shared, _open: Open) -> Json<Value> {
+    app.lock();
+    Json(json!({}))
+}
+
+// ---- notebooks ----
+
+async fn notebooks(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || {
+        let next = vault.next_code().ok().map(|c| c.to_string());
+        Ok(Json(json!({ "notebooks": vault.notebooks_json()?, "next": next })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct NewNotebook {
+    #[serde(default)]
+    title: String,
+    /// Given when a page already carries an unregistered code.
+    code: Option<String>,
+}
+
+async fn add_notebook(Open(vault): Open, Json(body): Json<NewNotebook>) -> Result<Json<Value>> {
+    blocking(move || {
+        let code = match body.code {
+            Some(code) => Some(NotebookCode::parse(&code).ok_or(Error::Bad("bad_code"))?),
+            None => None,
+        };
+        let title: String = body.title.trim().chars().take(120).collect();
+        Ok(Json(json!({ "id": vault.add_notebook(&title, code)? })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct NotebookChange {
+    title: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn update_notebook(Open(vault): Open, Path(id): Path<i64>, Json(body): Json<NotebookChange>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.update_notebook(id, body.title.as_deref().map(str::trim), body.archived)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn notebook_pages(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(vault.notebook_pages_json(id)?))).await
+}
+
+async fn set_notebook_photo(Open(vault): Open, Path((id, photo)): Path<(i64, String)>, body: Bytes) -> Result<Json<Value>> {
+    blocking(move || {
+        let image = imaging::decode(&body).map_err(|_| Error::Bad("unreadable_photo"))?;
+        let found = imaging::find_page(&image);
+        let quad = found.unwrap_or(Quad::FULL);
+        match &*photo {
+            // Covers can be dark or patterned, so the cut may fail. Then the
+            // whole photo is kept.
+            "cover" => vault.set_cover(id, &imaging::thumbnail(&imaging::straighten(&image, &quad, 1600.0), 900))?,
+            "inside" => {
+                let page = imaging::page(&image, &quad);
+                let look = imaging::paper_look(&page, &quad, found.is_some());
+                vault.set_inside(id, &imaging::thumbnail(&page, 1600), look)?;
+            }
+            _ => return Err(Error::NotFound),
+        }
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn image_answer(vault: Arc<Vault>, find: impl FnOnce(&Vault) -> Result<String> + Send + 'static) -> Result<Response> {
+    blocking(move || {
+        let (mime, bytes) = vault.read_file(&find(&vault)?)?;
+        Ok(([(header::CONTENT_TYPE, mime)], bytes.to_vec()).into_response())
+    })
+    .await
+}
+
+async fn notebook_photo(Open(vault): Open, Path((id, photo)): Path<(i64, String)>) -> Result<Response> {
+    image_answer(vault, move |v| v.notebook_photo(id, &photo)).await
+}
+
+// ---- capture ----
+
+#[derive(Deserialize)]
+struct CaptureInfo {
+    client_id: String,
+    #[serde(default)]
+    spread: bool,
+    batch: Option<i64>,
+}
+
+async fn capture(Open(vault): Open, Query(info): Query<CaptureInfo>, body: Bytes) -> Result<Json<Value>> {
+    blocking(move || {
+        if info.client_id.is_empty() || info.client_id.len() > 64 {
+            return Err(Error::Bad("bad_request"));
+        }
+        let mime = imaging::mime(&body).ok_or(Error::Bad("unsupported_photo"))?;
+        let sheets = if mime == "application/pdf" { Some(pdf::count(body.to_vec())?) } else { None };
+        let id = vault.add_captures(&info.client_id, info.spread, info.batch, mime, &body, sheets)?;
+        Ok(Json(json!({ "id": id, "pages": sheets.unwrap_or(1) })))
+    })
+    .await
+}
+
+async fn recent(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(vault.recent_json()?))).await
+}
+
+async fn retry(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.retry_jobs()?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+// ---- pages ----
+
+async fn review(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(vault.review_json()?))).await
+}
+
+async fn version(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(vault.version_json(id)?))).await
+}
+
+async fn version_image(Open(vault): Open, Path((id, kind)): Path<(i64, String)>) -> Result<Response> {
+    if kind != "original" {
+        return image_answer(vault, move |v| v.version_file(id, &kind)).await;
+    }
+    blocking(move || {
+        let file = vault.version_file(id, "original")?;
+        let (mut mime, bytes) = vault.read_file(&file)?;
+        let mut bytes = bytes.to_vec();
+        // Browsers show neither of them as a picture.
+        if ["image/heic", "application/pdf"].contains(&&*mime) {
+            let picture = worker::picture(&vault, &file, vault.sheet(id)?)?;
+            (mime, bytes) = ("image/jpeg".into(), imaging::jpeg(&picture.into(), 90));
+        }
+        Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct FileChoice {
+    notebook: i64,
+    number: Option<u32>,
+    /// Add to the page that already has this number.
+    #[serde(default)]
+    new_version: bool,
+}
+
+async fn file_version(Open(vault): Open, Path(id): Path<i64>, Json(choice): Json<FileChoice>) -> Result<Json<Value>> {
+    blocking(move || {
+        if choice.number.is_some_and(|n| n == 0 || n > 9999) {
+            return Err(Error::Bad("bad_number"));
+        }
+        let taken = if choice.new_version { Taken::NewVersion } else { Taken::Ask };
+        let filed = vault.file(id, choice.notebook, choice.number, taken, true, false, &[reason("you")])?;
+        Ok(Json(match filed {
+            Filed::Done => json!({}),
+            Filed::Taken { version } => json!({ "taken": version }),
+        }))
+    })
+    .await
+}
+
+async fn unsort(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.unsort(id, true, &[reason("you")])?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn discard(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.discard(id, &[reason_with("you", "duplicate")])?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn confirm(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.confirm(id)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn corners(Open(vault): Open, Path(id): Path<i64>, Json(quad): Json<Quad>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.set_corners(id, &quad, imaging::Whole::Yes)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn edges(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(json!({ "found": worker::find_edges(&vault, id)? })))).await
+}
+
+async fn whole(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.accept_whole(id)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct NewText {
+    text: String,
+}
+
+async fn set_text(Open(vault): Open, Path(id): Path<i64>, Json(new): Json<NewText>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.set_text(id, new.text.replace("\r\n", "\n").trim())?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn set_digest(Open(vault): Open, Path(id): Path<i64>, Json(new): Json<Digest>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.set_digest(id, &new.trimmed())?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// The place of each line of the text on the page, or null.
+async fn areas(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(json!(vault.line_places(id)?)))).await
+}
+
+/// Without a notebook and pages, it means everything.
+#[derive(Deserialize)]
+struct ReadAgain {
+    notebook: Option<i64>,
+    pages: Option<Vec<i64>>,
+    /// False only asks how long it would take.
+    start: bool,
+}
+
+async fn read_again(Open(vault): Open, Json(body): Json<ReadAgain>) -> Result<Json<Value>> {
+    blocking(move || {
+        let which = match (body.pages, body.notebook) {
+            (Some(pages), _) => Again::Pages(pages),
+            (None, Some(notebook)) => Again::Notebook(notebook),
+            (None, None) => Again::Everything,
+        };
+        Ok(Json(vault.read_again(&which, body.start)?))
+    })
+    .await
+}
+
+async fn stop_reading(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.stop_reading_again()?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// Sent as a body, so that searched words don't end up in addresses.
+#[derive(Deserialize)]
+struct Search {
+    query: String,
+    #[serde(flatten)]
+    filter: Filter,
+}
+
+async fn find(Open(vault): Open, Json(body): Json<Search>) -> Result<Json<Value>> {
+    blocking(move || {
+        let query = search::Query::new(&body.query);
+        // Without words, a filter alone lists pages.
+        if query.is_empty() && !body.filter.narrows() {
+            return Ok(Json(json!({ "pages": [], "total": 0, "unread": 0 })));
+        }
+        Ok(Json(vault.search_json(&query, &body.filter)?))
+    })
+    .await
+}
+
+async fn spots(Open(vault): Open, Path(id): Path<i64>, Json(body): Json<Search>) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(json!(vault.spots(id, &search::Query::new(&body.query))?)))).await
+}
+
+// ---- export ----
+
+#[derive(Deserialize)]
+struct Export {
+    format: Format,
+    notebook: Option<i64>,
+    #[serde(default)]
+    pages: Vec<i64>,
+}
+
+async fn export_pages(Open(vault): Open, Json(body): Json<Export>) -> Result<Response> {
+    blocking(move || {
+        let pages = vault.export_pages(body.notebook, &body.pages)?;
+        if pages.is_empty() {
+            return Err(Error::Bad("nothing_to_export"));
+        }
+        let file = export::export(&vault, &pages, body.format)?;
+        Ok(([(header::CONTENT_TYPE, file.mime), (header::HeaderName::from_static("x-extension"), file.extension)], file.bytes).into_response())
+    })
+    .await
+}
+
+// ---- backup ----
+
+fn is_backup(name: &str) -> bool {
+    name.starts_with("Inkognize ") && name.ends_with(".zip") && !name.contains(['/', '\\', ':'])
+}
+
+async fn backups(State(app): Shared, _open: Open) -> Result<Json<Value>> {
+    blocking(move || {
+        let folder = app.backup_folder();
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_backup(&name) {
+                files.push(json!({ "name": name, "size": entry.metadata()?.len() }));
+            }
+        }
+        // The names start with the date.
+        files.sort_by_key(|f| std::cmp::Reverse(f["name"].to_string()));
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        Ok(Json(json!({ "now": *app.backup.lock().unwrap(), "folder": folder.to_string_lossy(), "files": files })))
+    })
+    .await
+}
+
+async fn start_backup(State(app): Shared, Open(vault): Open) -> Result<Json<Value>> {
+    {
+        let mut now = app.backup.lock().unwrap();
+        if now.running {
+            return Ok(Json(json!({})));
+        }
+        *now = Backup { running: true, ..Backup::default() };
+    }
+    let time = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let time = time.format(time::macros::format_description!("[year]-[month]-[day] [hour][minute][second]")).unwrap_or_default();
+    let name = format!("Inkognize {time}.zip");
+    std::thread::spawn(move || {
+        let progress = |done, total| {
+            let mut now = app.backup.lock().unwrap();
+            (now.done, now.total) = (done, total);
+        };
+        let work = || backup::create(&vault, &app.dir, &app.backup_folder().join(&name), &progress);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        if let Ok(Err(e)) = &result {
+            eprintln!("backup: {e}");
+        }
+        let ok = matches!(result, Ok(Ok(())));
+        *app.backup.lock().unwrap_or_else(|e| e.into_inner()) = Backup { failed: !ok, finished: ok.then_some(name), ..Backup::default() };
+    });
+    Ok(Json(json!({})))
+}
+
+async fn download_backup(State(app): Shared, _open: Open, Path(name): Path<String>) -> Result<Response> {
+    if !is_backup(&name) {
+        return Err(Error::NotFound);
+    }
+    let file = tokio::fs::File::open(app.backup_folder().join(&name)).await?;
+    let size = file.metadata().await?.len();
+    let headers = [
+        (header::CONTENT_TYPE, "application/zip".to_string()),
+        (header::CONTENT_LENGTH, size.to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+    ];
+    Ok((headers, Body::from_stream(ReaderStream::with_capacity(file, 256 * 1024))).into_response())
+}
+
+/// Only possible while there are no notes yet, like the setup itself.
+async fn restore(State(app): Shared, body: Body) -> Result<Json<Value>> {
+    if app.vault_path().exists() || app.dir.join("inkognize.db").exists() {
+        return Err(Error::Bad("already_set_up"));
+    }
+    std::fs::create_dir_all(&app.dir)?;
+    let part = app.dir.join(format!("upload-{}.part", hex(&random::<8>())));
+    let receive = async {
+        let stream = body.into_data_stream().map_err(std::io::Error::other);
+        let mut file = tokio::fs::File::create(&part).await?;
+        tokio::io::copy(&mut StreamReader::new(stream), &mut file).await?;
+        file.sync_all().await
+    };
+    let received = receive.await;
+    let from = part.clone();
+    let result = blocking(move || {
+        received?;
+        let _one_at_a_time = app.login.lock().unwrap();
+        backup::restore(&from, &app.dir).map_err(|e| {
+            eprintln!("restore: {e}");
+            Error::Bad("bad_backup")
+        })
+    })
+    .await;
+    let _ = std::fs::remove_file(&part);
+    result.map(|files| Json(json!({ "files": files })))
+}
+
+// ---- settings ----
+
+async fn settings(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || {
+        let models = worker::ollama(&vault)?.vision_models();
+        Ok(Json(json!({
+            "ollama_url": vault.setting("ollama_url", worker::DEFAULT_URL)?,
+            "code_model": vault.setting("code_model", worker::DEFAULT_MODEL)?,
+            "text_model": vault.setting("text_model", worker::DEFAULT_MODEL)?,
+            "reachable": models.is_ok(),
+            "models": models.unwrap_or_default(),
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct NewSettings {
+    ollama_url: String,
+    code_model: String,
+    text_model: String,
+}
+
+async fn save_settings(Open(vault): Open, Json(new): Json<NewSettings>) -> Result<Json<Value>> {
+    blocking(move || {
+        let url = new.ollama_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(Error::Bad("bad_address"));
+        }
+        vault.set_setting("ollama_url", url)?;
+        vault.set_setting("code_model", new.code_model.trim())?;
+        vault.set_setting("text_model", new.text_model.trim())?;
+        vault.retry_jobs()?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_is_found_among_other_programs_cookies() {
+        let token = |cookies: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for c in cookies {
+                headers.append(header::COOKIE, HeaderValue::from_static(c));
+            }
+            session_token(&headers).map(String::from)
+        };
+        assert_eq!(token(&["other=1; ink=abc"]).as_deref(), Some("abc"));
+        assert_eq!(token(&["other=1", "ink=abc"]).as_deref(), Some("abc"));
+        assert_eq!(token(&["pink=1"]), None);
+    }
+}

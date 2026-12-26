@@ -1,0 +1,129 @@
+# Inkognize · 墨識
+
+Photograph notebook pages. The app files each one in the right notebook, and asks when it isn't
+sure. Everything is encrypted and stays on your own machines. The full plan is in
+[docs/PLAN.md](docs/PLAN.md).
+
+## Run it
+
+Double-click `Inkognize.exe`. It is one file: nothing to install and no other files needed, except
+[Ollama](https://ollama.com) with a vision model for reading (`ollama pull qwen2.5vl:7b`). It opens
+the browser at http://127.0.0.1:7420. Keep its window open; closing it stops the app.
+
+The notes go into `data` next to the program, with `config.txt` and `backups`. To move Inkognize,
+move the whole folder. `Inkognize.exe --help` lists options for other places and addresses.
+
+**On your phone, same network:** open the encrypted address that the window shows, such as
+`https://192.168.1.20:7443`. `other_devices = false` in `config.txt` turns it off.
+
+The browser warns once, because the app makes its own certificate. Compare the SHA-256 fingerprint
+with the one printed at the start, then continue. The certificate and its key are in
+`data/https.pem`; delete it to get a new one.
+
+With such a certificate, browsers may refuse the service worker, so opening the app while the PC is
+off may not work. For that, use Tailscale on both devices, which has a trusted certificate:
+
+```powershell
+tailscale serve --bg 7420
+```
+
+Then open the `https://…ts.net` address it prints.
+
+## Settings file
+
+`config.txt` is read at start, and written with its explanations if it is missing. `backup_folder` says where backups go; empty means `backups` next to
+the program. `normal_security` has two values:
+
+| `normal_security` | Effect |
+|---|---|
+| `true` | Minimum password lengths, second password, waits after wrong passwords, lock after 30 minutes |
+| `false` | For testing: any password, one password box, no waits, no automatic lock |
+
+Without the file, it is `true`. After switching back to `true`, set up again or change the
+password: a short one made while testing stays valid until then.
+
+## What works now (Phases 1 to 4 of the plan)
+
+- Password, second password for when the first is forgotten, encrypted database and image files, auto-lock
+- Notebook registration with codes, covers and paper look
+- Upload of JPEG, PNG, WebP, HEIC and PDF. Every page of a PDF is filed like a photo, up to 500 pages
+- Camera or upload, single page or spread, capture into one notebook, photos wait on the phone when offline
+- The server finds the page edges, also on light tables and under a finger, and says when a page is cut off
+- Handwriting read by Ollama in the background, corrected by hand, never overwritten after a correction
+- Reading again for chosen pages, a notebook or everything, with the time it takes shown first
+- Search in English and Chinese, with small spelling differences allowed, by date and to-do. The lines
+  that fit are marked on the page
+- Title, summary, keywords, names, dates and to-dos for every page. Your own version always stays
+- Suggestions for pages without a code: from the photo before or after, and from similar topics. They
+  are never filed because of that alone. In a spread, the facing page also gives the page number
+- Export of pages or whole notebooks: PDF (scan, vector or typed), SVG, Markdown, Word. PDFs need a
+  Chinese font on the PC, which Windows has
+- Backup in one encrypted file, checked after writing, and restore
+- Page detection, perspective, fold shadow and light correction, manual corners and rotation
+- Code reading with two independent looks, the filing rules of the plan, Review screen, undo, versions
+- English and Traditional Chinese
+
+Not yet: flattening of curved pages (UVDoc).
+
+## Backup
+
+Settings → **Back up now** writes one file with everything, still encrypted, and reads it back as a
+test. Keep a copy on another drive. It opens with the password that was valid when it was made.
+
+To restore, start the app without data, for example on a new PC, and choose **Restore a backup** on
+the first screen. Or:
+
+```powershell
+./Inkognize.exe restore "D:\Inkognize 2026-12-26 145104.zip"
+```
+
+## Measure code reading (Phase 0)
+
+Name each photo after its code (`A01-12.jpg`, `A01-12 dark.jpg`, `none 3.jpg` for a page without
+one, `A01-12+A01-13.jpg` for a spread), then:
+
+```powershell
+./Inkognize.exe probe D:\path\to\photos --model qwen2.5vl:7b
+```
+
+`python scripts/make_samples.py samples` draws practice photos. They are much easier than real
+handwriting, so they only show that everything runs.
+
+## How it is built
+
+| File | Does |
+|---|---|
+| `src/code.rs` | Notebook codes and look-alike characters |
+| `src/decide.rs` | The filing rules. No I/O, every row of the plan's table is tested |
+| `src/imaging.rs` | Page cleanup, code box, line spacing. Plain Rust, no OpenCV |
+| `src/reader.rs` | Asks Ollama to read codes and handwriting, unloads the model afterwards |
+| `src/search.rs` | Finds words in the text of pages. No I/O |
+| `src/lines.rs` | Finds the lines of writing on a page and matches them with the text |
+| `src/digest.rs` | Titles, summaries, keywords and to-dos, without what a model invents |
+| `src/export.rs` | PDF, SVG, Markdown and Word files |
+| `src/backup.rs` | Backup and restore |
+| `src/pdf.rs` | Draws the pages of uploaded PDFs |
+| `src/start.rs` | Start by double-click: folder, browser, error window |
+| `src/cipher.rs` | The database's encryption in Rust, in place of OpenSSL |
+| `src/crypto.rs` | Keys and file encryption, adapted from Ghostline |
+| `src/store.rs` | SQLCipher database and encrypted files |
+| `src/worker.rs` | Three queues: cleaning, reading codes plus filing, and reading text |
+| `src/config.rs`, `config.txt` | The settings file |
+| `src/tls.rs` | The certificate for other devices on the network |
+| `src/web.rs`, `web/` | API and the web app |
+
+## Build it
+
+Needs Rust and a C compiler: the Visual Studio C++ build tools on Windows, Xcode's command line
+tools on a Mac, gcc on Linux.
+
+```powershell
+cargo build --release
+```
+
+The result is `target/release/inkognize`. On Windows, copy it over `Inkognize.exe` while the app is
+closed.
+
+`.github/workflows/build.yml` builds and tests all three systems on GitHub.
+
+`cargo test` needs no Ollama.
