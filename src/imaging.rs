@@ -484,29 +484,154 @@ fn largest_quad(hull: &[Point]) -> Option<[Point; 4]> {
 
 /// Split an open spread at the fold into its left and right page.
 pub fn split_spread(photo: &RgbImage, spread: &Quad) -> [Quad; 2] {
-    let flat = straighten(photo, spread, 1000.0);
-    let (w, h) = (flat.width() as usize, flat.height() as usize);
-    // Brightness of the paper in each column, ignoring ink.
-    let columns: Vec<f32> = (0..w)
-        .map(|x| {
-            let mut column: Vec<u8> = (h / 8..h - h / 8).map(|y| luma(flat.get_pixel(x as u32, y as u32))).collect();
-            let at = column.len() * 7 / 10;
-            f32::from(*column.select_nth_unstable(at).1)
-        })
-        .collect();
-    let smooth = |x: usize| columns[x - 3..=x + 3].iter().sum::<f32>() / 7.0;
-    let (from, to) = (w * 42 / 100, w * 58 / 100);
-    let darkest = (from..to).min_by(|&a, &b| smooth(a).total_cmp(&smooth(b))).unwrap();
-    let beside = (smooth(w * 35 / 100) + smooth(w * 65 / 100)) / 2.0;
-    let fold = if smooth(darkest) < beside * 0.95 {
-        darkest as f32 / w as f32
-    } else {
-        0.5
-    };
+    let (spread, fold) = upright(photo, spread);
+    let [above, below] = fold.unwrap_or([0.5; 2]);
     let map = Projection::new(&spread.0);
     let [tl, tr, br, bl] = spread.0;
-    let (top, bottom) = (map.at(fold, 0.0), map.at(fold, 1.0));
+    let (top, bottom) = (map.at(above, 0.0), map.at(below, 1.0));
     [Quad([tl, top, bottom, bl]), Quad([top, tr, br, bottom])]
+}
+
+/// Turn a spread so that its fold runs from top to bottom, and find the fold.
+///
+/// A phone held flat above a book often doesn't notice that it was turned. The
+/// photo then lies on its side.
+fn upright(photo: &RgbImage, spread: &Quad) -> (Quad, Option<[f32; 2]>) {
+    let [a, b, c, d] = spread.0;
+    let flat = straighten(photo, spread, 1000.0);
+    let fold = find_fold(&flat);
+    if flat.width() >= flat.height() {
+        return (*spread, fold.map(|f| f.1));
+    }
+    // Phones are mostly turned to the left. The top of the book is then on the right.
+    let turned = Quad([b, c, d, a]);
+    let flat = straighten(photo, &turned, 1000.0);
+    let turned_fold = find_fold(&flat);
+    // Without an outline the shape is that of the photo and says nothing about the book.
+    if *spread == Quad::FULL && turned_fold.map_or(0.0, |f| f.0) <= fold.map_or(0.0, |f| f.0) {
+        return (*spread, fold.map(|f| f.1));
+    }
+    let turned_fold = turned_fold.map(|f| f.1);
+    if top_left_filled(&flat) < -0.1 {
+        return (Quad([d, a, b, c]), turned_fold.map(|[above, below]| [1.0 - below, 1.0 - above]));
+    }
+    (turned, turned_fold)
+}
+
+/// Pages are written from the top left. Positive when the ink of a spread is
+/// nearer to there, negative when it is upside down, near 0 when nobody can tell.
+fn top_left_filled(flat: &RgbImage) -> f32 {
+    let (w, h) = (flat.width() as usize, flat.height() as usize);
+    let gray: Vec<u8> = flat.pixels().map(luma).collect();
+    // Closing removes ink, but keeps shadows and fingers.
+    let paper = spread_value(&spread_value(&gray, w, h, 8, true), w, h, 8, false);
+    let (mut ink, mut sum) = (0u32, 0.0);
+    for y in h / 12..h - h / 12 {
+        for x in 0..w {
+            let across = (x as f32 / w as f32 * 2.0).fract();
+            if (0.08..0.92).contains(&across) && f32::from(gray[y * w + x]) < 0.72 * f32::from(paper[y * w + x]) {
+                ink += 1;
+                sum += 1.0 - across - y as f32 / h as f32;
+            }
+        }
+    }
+    if (ink as usize) < w * h / 2000 { 0.0 } else { sum / ink as f32 }
+}
+
+/// Where the fold meets the top and the bottom of a straightened spread, and
+/// how dark it is.
+///
+/// The paper bends down at the fold, so it is a soft shadow. Printed margin
+/// lines are darker but thin. They only count when there is no shadow.
+fn find_fold(flat: &RgbImage) -> Option<(f32, [f32; 2])> {
+    const BANDS: usize = 12;
+    let (w, h) = (flat.width() as usize, flat.height() as usize);
+    if w < 200 || h < 100 {
+        return None;
+    }
+    // Brightness of the paper in each column of a band, ignoring ink.
+    let bands: Vec<Vec<u8>> = (0..BANDS)
+        .map(|b| {
+            let rows = h / 10 + b * h * 8 / 10 / BANDS..h / 10 + (b + 1) * h * 8 / 10 / BANDS;
+            (0..w)
+                .map(|x| {
+                    let mut column: Vec<u8> = rows.clone().map(|y| luma(flat.get_pixel(x as u32, y as u32))).collect();
+                    let at = column.len() * 7 / 10;
+                    *column.select_nth_unstable(at).1
+                })
+                .collect()
+        })
+        .collect();
+    let percent = |v: usize| (w * v / 100) as i32;
+    let middle = w as i32 / 2;
+    // How much darker each column is than the paper on both sides.
+    let valley = |bands: &[Vec<u8>], beside: usize| {
+        columns(bands, beside + 2, |mean, x| {
+            let paper = (mean(x - beside) + mean(x + beside)) / 2.0;
+            (paper - mean(x)) / paper.max(1.0)
+        })
+    };
+    // Closing removes lines thinner than this, but no shadow.
+    let thin = w / 160;
+    let soft: Vec<Vec<u8>> =
+        bands.iter().map(|b| spread_value(&spread_value(b, w, 1, thin, true), w, 1, thin, false)).collect();
+    let (mut dark, mut fold) = darkest_line(&valley(&soft, w * 4 / 100), middle, percent(12), percent(10));
+    if dark < 0.02 {
+        (dark, fold) = darkest_line(&valley(&bands, w / 100), middle, percent(4), percent(4));
+    }
+    // With light from one side, one page fades into the shadow and the other
+    // begins bright. The fold is where it jumps, beside the darkest place.
+    let near = if dark < 0.02 { middle } else { ((fold[0] + fold[1]) / 2.0 * w as f32) as i32 };
+    let step = (w / 160).max(2);
+    let jump = |sign: f32| {
+        let rise = |mean: &dyn Fn(usize) -> f32, x: usize| (mean(x + step) - mean(x - step)) * sign / mean(x).max(1.0);
+        // Light that only fades rises just as much a little further on.
+        let jumps = columns(&soft, 3 * step + 2, |mean, x| {
+            rise(mean, x) - rise(mean, x - 2 * step).max(rise(mean, x + 2 * step)).max(0.0)
+        });
+        darkest_line(&jumps, near, percent(5), percent(5))
+    };
+    let (up, down) = (jump(1.0), jump(-1.0));
+    let (best, other) = if up.0 > down.0 { (up, down) } else { (down, up) };
+    // An even shadow falls and rises alike.
+    if best.0 >= 0.05 && other.0 < 0.5 * best.0 {
+        return Some(best);
+    }
+    (dark >= 0.02).then_some((dark, fold))
+}
+
+/// A value for each column of each band, from the brightness around it.
+/// 0 where `reach` goes past the picture.
+fn columns(bands: &[Vec<u8>], reach: usize, value: impl Fn(&dyn Fn(usize) -> f32, usize) -> f32) -> Vec<Vec<f32>> {
+    let one = |band: &Vec<u8>| {
+        let mean = |x: usize| band[x - 2..=x + 2].iter().map(|&v| f32::from(v)).sum::<f32>() / 5.0;
+        let inside = reach..band.len().saturating_sub(reach);
+        // One band must not decide alone.
+        (0..band.len()).map(|x| if inside.contains(&x) { value(&mean, x).clamp(-0.2, 0.3) } else { 0.0 }).collect()
+    };
+    bands.iter().map(one).collect()
+}
+
+/// The line from top to bottom with the highest values, no further than `reach`
+/// from a column. Returns their mean, and where the line meets top and bottom.
+fn darkest_line(values: &[Vec<f32>], middle: i32, reach: i32, lean: i32) -> (f32, [f32; 2]) {
+    let w = values[0].len() as f32;
+    let mut found = (0.0f32, 0.0f32, [0.5; 2]);
+    for at in middle - reach..=middle + reach {
+        for lean in (-lean..=lean).step_by(4) {
+            let x = |along: f32| at as f32 + lean as f32 * (along - 0.5);
+            // The bands leave out a tenth at the top and at the bottom.
+            let along = |b: usize| 0.1 + 0.8 * (b as f32 + 0.5) / values.len() as f32;
+            let mean = values.iter().enumerate().map(|(b, v)| v[x(along(b)) as usize]).sum::<f32>() / values.len() as f32;
+            // Of two that are alike, the one closer to the middle.
+            let off = (at - middle).abs() as f32 / w + 0.2 * lean.abs() as f32 / w;
+            let score = mean * (1.0 - 2.0 * off);
+            if score > found.0 {
+                found = (score, mean, [x(0.0) / w, x(1.0) / w]);
+            }
+        }
+    }
+    (found.1, found.2)
 }
 
 // ---- cleaning ----

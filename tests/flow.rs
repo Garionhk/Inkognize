@@ -8,6 +8,7 @@ use inkognize::{
     backup,
     code::NotebookCode,
     digest::Digest,
+    error::Error,
     export::{self, Format},
     crypto::{VaultFile, hex, random},
     decide::{CodeRead, reason},
@@ -42,12 +43,21 @@ impl Drop for Folder {
 
 /// A bright page on a dark desk. `seed` changes what is written on it.
 fn photo(seed: u32) -> Vec<u8> {
-    let image = RgbImage::from_fn(600, 800, |x, y| {
-        let page = (60..540).contains(&x) && (60..740).contains(&y);
+    paper(seed, 600)
+}
+
+/// An open book: wider than tall.
+fn open_book(seed: u32) -> Vec<u8> {
+    paper(seed, 1100)
+}
+
+fn paper(seed: u32, width: u32) -> Vec<u8> {
+    let image = RgbImage::from_fn(width, 800, |x, y| {
+        let page = (60..width - 60).contains(&x) && (60..740).contains(&y);
         let mut mix = (x / 9).wrapping_mul(0x9e37_79b1) ^ (y / 12).wrapping_mul(0x85eb_ca77) ^ seed.wrapping_mul(0xc2b2_ae3d);
         mix = (mix ^ (mix >> 15)).wrapping_mul(0x2c1b_3c6d);
         let ink = (y / 12).is_multiple_of(3) && (mix >> 16) % 5 < 2;
-        match (page, ink && (100..500).contains(&x) && (120..700).contains(&y)) {
+        match (page, ink && (100..width - 100).contains(&x) && (120..700).contains(&y)) {
             (false, _) => Rgb([50, 40, 30]),
             (true, true) => Rgb([30, 30, 60]),
             (true, false) => Rgb([240, 240, 235]),
@@ -186,7 +196,7 @@ fn a_spread_files_the_page_without_a_code_by_its_neighbour() {
     let folder = Folder::new();
     let vault = folder.vault();
     let a = vault.add_notebook("", None).unwrap();
-    let capture = snap(&vault, "1", &photo(1), None, &[read(&[]), read(&["A01-9"])]);
+    let capture = snap(&vault, "1", &open_book(1), None, &[read(&[]), read(&["A01-9"])]);
     let versions = vault.versions(capture).unwrap();
     assert_eq!(versions.len(), 2);
     assert!(versions.iter().all(|v| v.notebook == Some(a)));
@@ -208,7 +218,7 @@ fn nothing_is_lost_when_ollama_is_away_or_a_photo_is_sent_twice() {
     assert_eq!(outcome, Err(JobError::Later("ollama_busy")));
     vault.finish_job(&job, outcome).unwrap();
     assert_eq!(vault.status_json().unwrap()["problem"], "ollama_busy");
-    assert!(work_text(&vault, "m", &|_| Err(ReadError::Busy)).unwrap(), "the text is still to be read");
+    assert!(!work_text(&vault, "m", &|_| unreachable!()).unwrap(), "the text waits too");
     assert!(!vault.busy().unwrap(), "waits before trying again");
 
     // Cleaned already, so the user can file it by hand. The app then keeps out.
@@ -219,6 +229,39 @@ fn nothing_is_lost_when_ollama_is_away_or_a_photo_is_sent_twice() {
     let job = vault.take_job(Stage::Read).unwrap().unwrap();
     read_and_file(&vault, &job, &|_, _| Ok(read(&["C55-1"]))).unwrap();
     assert_eq!(vault.version_json(version.id).unwrap()["number"], 3);
+}
+
+#[test]
+fn ollama_is_asked_again_after_15_minutes_and_one_answer_wakes_all() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    vault.add_notebook("", None).unwrap();
+    let away = || ReadError::Away("closed".into());
+    let first = snap(&vault, "1", &photo(1), None, &[read(&["A01-1"])]);
+    let second = snap(&vault, "2", &photo(2), None, &[read(&["A01-2"])]);
+    let id = |capture| vault.versions(capture).unwrap()[0].id;
+    vault.set_text(id(first), "buy ink").unwrap();
+
+    // More often than a summary may fail: being away doesn't count.
+    for _ in 0..8 {
+        vault.ollama_answered().unwrap(); // Due again.
+        assert!(work_digest(&vault, &|_| Err(away())).unwrap());
+    }
+    let status = vault.status_json().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let wait = status["next_try"].as_i64().unwrap() - now;
+    assert!((895..=901).contains(&wait), "{wait}");
+    assert_eq!(status["problem"], "ollama");
+    assert!(!vault.busy().unwrap() && !vault.text_waiting().unwrap(), "the other page waits as well");
+
+    // A new photo asks at once. The answer starts the rest.
+    let third = snap(&vault, "3", &photo(3), None, &[read(&["A01-3"])]);
+    assert_eq!(vault.versions(third).unwrap()[0].state, "filed");
+    let status = vault.status_json().unwrap();
+    assert!(status["problem"].is_null() && status["next_try"].is_null());
+    assert!(work_digest(&vault, &|_| Ok(Digest::default())).unwrap());
+    assert!(work_text(&vault, "m", &|_| Ok("x".into())).unwrap());
+    assert_eq!(vault.version_json(id(second)).unwrap()["text"]["text"], "x");
 }
 
 #[test]
@@ -459,11 +502,11 @@ fn the_facing_page_gives_the_number() {
     let folder = Folder::new();
     let vault = folder.vault();
     let a = vault.add_notebook("", None).unwrap();
-    let capture = snap(&vault, "s", &photo(1), None, &[read(&[]), read(&["A01-13"])]);
+    let capture = snap(&vault, "s", &open_book(1), None, &[read(&[]), read(&["A01-13"])]);
     let pages: Vec<_> = vault.versions(capture).unwrap().iter().map(|v| (v.notebook, v.number)).collect();
     assert_eq!(pages, [(Some(a), Some(12)), (Some(a), Some(13))]);
     // Page 12 is there already: keep the page, without a number.
-    let capture = snap(&vault, "t", &photo(2), None, &[read(&["A01-11"]), read(&[])]);
+    let capture = snap(&vault, "t", &open_book(2), None, &[read(&["A01-11"]), read(&[])]);
     let pages: Vec<_> = vault.versions(capture).unwrap().iter().map(|v| (v.notebook, v.number)).collect();
     assert_eq!(pages, [(Some(a), Some(11)), (Some(a), None)]);
 }
@@ -528,4 +571,69 @@ fn every_page_of_a_pdf_becomes_a_page() {
     }
     assert!(vault.take_job(Stage::Clean).unwrap().is_none());
     assert!(pdf::count(b"%PDF-1.7 broken".to_vec()).is_err());
+}
+
+#[test]
+fn only_photos_outside_notebooks_can_be_deleted() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    vault.add_notebook("", None).unwrap();
+    let on_disk = || fs::read_dir(folder.0.join("files")).unwrap().count();
+
+    // Without a trace: the page, its text and every file.
+    let alone = snap(&vault, "alone", &photo(1), None, &[read(&[])]);
+    let page = vault.versions(alone).unwrap()[0].id;
+    assert!(work_text(&vault, "m", &|_| Ok("lamp".into())).unwrap());
+    assert_eq!(on_disk(), 4);
+    vault.delete_page(page).unwrap();
+    assert_eq!(on_disk(), 0);
+    assert!(found(&vault, "lamp").is_empty());
+    assert!(matches!(vault.delete_page(page), Err(Error::NotFound)));
+    assert_eq!(vault.recent_json().unwrap(), serde_json::json!([]));
+
+    // A page in a notebook stays, until it is taken out.
+    let filed = snap(&vault, "filed", &photo(2), None, &[read(&["A01-1"])]);
+    let page = vault.versions(filed).unwrap()[0].id;
+    assert!(matches!(vault.delete_page(page), Err(Error::Bad("in_notebook"))));
+    assert!(vault.delete_photo(filed).is_err());
+    vault.unsort(page, true, &[reason("you")]).unwrap();
+    vault.delete_page(page).unwrap();
+    assert_eq!(on_disk(), 0);
+
+    // Two pages in one photo: it stays for the page that is left.
+    let both = snap(&vault, "both", &open_book(3), None, &[read(&["A01-4"]), read(&["A01-5"])]);
+    let [left, right] = [0, 1].map(|n| vault.versions(both).unwrap()[n].id);
+    vault.unsort(left, true, &[reason("you")]).unwrap();
+    vault.delete_page(left).unwrap();
+    assert!(vault.read_file(&vault.version_file(right, "original").unwrap()).is_ok());
+    assert_eq!(vault.versions(both).unwrap().len(), 1);
+
+    // The pages of a PDF share a file. Its first page may be gone when it is sent again.
+    let before = on_disk();
+    let first = vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2)).unwrap();
+    vault.delete_photo(first).unwrap();
+    assert_eq!(on_disk(), before + 1);
+    assert_eq!(vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2)).unwrap(), first + 1);
+    vault.delete_photo(first + 1).unwrap();
+    assert_eq!(on_disk(), before);
+}
+
+#[test]
+fn deleting_during_work_does_not_stop_the_other_page() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    vault.add_notebook("", None).unwrap();
+    let id = vault.add_capture("x", true, None, "image/jpeg", &open_book(1)).unwrap();
+    let job = clean_next(&vault);
+    let [left, right] = [0, 1].map(|n| vault.versions(id).unwrap()[n].id);
+    let outcome = read_and_file(&vault, &job, &|_, _| {
+        let _ = vault.delete_page(left);
+        Ok(read(&["A01-5"]))
+    });
+    assert_eq!(outcome, Err(JobError::Later("page_deleted")));
+    vault.finish_job(&job, outcome).unwrap();
+    vault.retry_jobs().unwrap();
+    let job = vault.take_job(Stage::Read).unwrap().unwrap();
+    read_and_file(&vault, &job, &|_, _| Ok(read(&["A01-5"]))).unwrap();
+    assert_eq!(vault.version_json(right).unwrap()["state"], "filed");
 }

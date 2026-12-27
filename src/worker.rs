@@ -39,7 +39,11 @@ pub fn work_text(vault: &Vault, model: &str, read: &dyn Fn(&[u8]) -> std::result
         Err(Error::NotFound) => Err(JobError::Later("corners_changed")),
         Err(e) => Err(e.into()),
     };
+    let answered = outcome.is_ok();
     vault.finish_text_job(&job, model, start.elapsed().as_secs_f64(), outcome)?;
+    if answered {
+        vault.ollama_answered()?;
+    }
     Ok(true)
 }
 
@@ -47,8 +51,12 @@ pub fn work_text(vault: &Vault, model: &str, read: &dyn Fn(&[u8]) -> std::result
 pub fn work_digest(vault: &Vault, sum_up: &dyn Fn(&str) -> std::result::Result<Digest, ReadError>) -> Result<bool> {
     let Some((version, text)) = vault.take_digest_job()? else { return Ok(false) };
     let start = std::time::Instant::now();
-    let digest = sum_up(&text).map_err(later).ok();
-    vault.finish_digest_job(version, &text, start.elapsed().as_secs_f64(), digest.as_ref())?;
+    let outcome = sum_up(&text).map_err(later);
+    let answered = outcome.is_ok();
+    vault.finish_digest_job(version, &text, start.elapsed().as_secs_f64(), outcome)?;
+    if answered {
+        vault.ollama_answered()?;
+    }
     Ok(true)
 }
 
@@ -61,7 +69,11 @@ pub fn recheck(vault: &Vault) -> Result<()> {
     let topics = Topics::new(vault.known()?);
     for capture in captures {
         let versions = vault.versions(capture.id)?;
-        file_all(vault, &capture, &versions, Some(&topics))?;
+        match file_all(vault, &capture, &versions, Some(&topics)) {
+            // Deleted meanwhile.
+            Err(Error::NotFound) => {}
+            other => other?,
+        }
     }
     Ok(())
 }
@@ -103,9 +115,13 @@ impl Topics {
 fn later(e: ReadError) -> JobError {
     match e {
         ReadError::Busy => JobError::Later("ollama_busy"),
-        ReadError::Failed(text) => {
+        ReadError::Away(text) => {
             eprintln!("Ollama: {text}");
             JobError::Later("ollama")
+        }
+        ReadError::Failed(text) => {
+            eprintln!("Ollama: {text}");
+            JobError::Later("ollama_error")
         }
     }
 }
@@ -134,6 +150,8 @@ impl From<Error> for JobError {
         match e {
             // Clean again with the new corners.
             Error::Bad("corners_changed") => Self::Later("corners_changed"),
+            // The user deleted one page of the photo. Go on with the other.
+            Error::NotFound => Self::Later("page_deleted"),
             e => {
                 eprintln!("job failed: {e}");
                 Self::Never("internal")
@@ -231,6 +249,7 @@ pub fn read_and_file(vault: &Vault, capture: &Capture, read_code: ReadCode) -> J
             };
             // The untrimmed page, so the code can't have been cut off.
             let read = read_code(&imaging::page(&photo, &v.quad), corners).map_err(later)?;
+            vault.ollama_answered()?;
             vault.set_read(v.id, &v.quad, &read)?;
             v.read = Some(read);
         }

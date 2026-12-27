@@ -91,8 +91,11 @@ password: a short one made while testing stays valid until then.
 - Notebook registration with codes, covers and paper look
 - Upload of JPEG, PNG, WebP, HEIC and PDF. Every page of a PDF is filed like a photo, up to 500 pages
 - Camera or upload, single page or spread, capture into one notebook, photos wait on the phone when offline
+- An open spread is split at the fold, also when the phone saved the photo lying on its side
 - The server finds the page edges, also on light tables and under a finger, and says when a page is cut off
 - Handwriting read by Ollama in the background, corrected by hand, never overwritten after a correction
+- When Ollama is closed or busy, everything waits and is tried again every 15 minutes. The app shows the
+  time of the next try. "Try again now" or a new photo asks at once, and one answer starts the whole queue
 - Reading again for chosen pages, a notebook or everything, with the time it takes shown first
 - Search in English and Chinese, with small spelling differences allowed, by date and to-do. The lines
   that fit are marked on the page
@@ -103,6 +106,8 @@ password: a short one made while testing stays valid until then.
   Chinese font on the PC, which Windows has
 - Vector files keep the colors of your pens. In an SVG each pen is a group, so it can be recolored at
   once. Very light ink, such as a highlighter, is not traced
+- Deleting photos that are in no notebook, for good and after a question. Pages in a notebook have to be
+  taken out first. Older backups still contain a deleted photo
 - Backup in one encrypted file, checked after writing, and restore
 - Page detection, perspective, fold shadow and light correction, manual corners and rotation
 - Code reading with two independent looks, the filing rules of the plan, Review screen, undo, versions

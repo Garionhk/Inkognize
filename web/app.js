@@ -107,7 +107,7 @@ let refresh = null; // Updates the current screen, if it can.
 async function loadState(options) {
   try {
     const fresh = await api("GET", "state", null, options);
-    Object.assign(state, { problem: null, waiting: 0, failed: 0, reading: 0, reading_seconds: 0, again: 0 }, fresh, { online: true });
+    Object.assign(state, { problem: null, next_try: null, waiting: 0, failed: 0, reading: 0, reading_seconds: 0, again: 0 }, fresh, { online: true });
   } catch {
     state.online = false;
   }
@@ -408,7 +408,7 @@ async function capture() {
     if (!state.online) notes.push(t("offline"));
     else if (!state.open && waiting.length) notes.push(t("locked_pending"));
     if (state.open && !active().length) notes.push(t("no_notebooks_yet"));
-    if (state.problem?.startsWith("ollama")) notes.push(t(`problem_${state.problem}`));
+    if (state.problem?.startsWith("ollama")) notes.push(problem(state.problem));
     notice.replaceChildren(...notes.map((n) => h("p", { class: "notice" }, n)),
       ...(state.waiting > 1 ? [h("p", { class: "muted" }, t("waiting_n", { n: state.waiting }))] : []),
       ...(state.problem || state.failed ? [h("button", { onclick: act(async () => { await api("POST", "retry"); await tick(); }) }, t("retry"))] : []));
@@ -424,7 +424,7 @@ async function capture() {
     });
     const sent = recent.flatMap((c) => {
       const label = c.job === "failed" ? h("span", { class: "bad" }, t(c.error === "unreadable_photo" ? "e_unreadable_photo" : "job_failed")) : h("span", {}, t("processing"));
-      return c.pages.length ? c.pages.map((p) => shot(p, label.cloneNode(true))) : [h("div", { class: "shot" }, h("i", { class: "blank" }), label)];
+      return c.pages.length ? c.pages.map((p) => shot(p, label.cloneNode(true))) : [h("div", { class: "shot" }, h("i", { class: "blank" }), label, c.job === "failed" && deleteButton(`captures/${c.id}`, async () => { await tick(); update(); }))];
     });
     const all = [...local, ...sent];
     list.replaceChildren(...(all.length ? all : [h("p", { class: "muted" }, t("nothing_yet"))]));
@@ -444,10 +444,32 @@ function shot(p, label) {
   if (p.state === "filed") where = tag(pageLabel(p.code, p.number), p.check ? "unsure" : "");
   if (p.state === "review") where = h("span", { class: "bad" }, t("review"));
   if (p.state === "unsorted") where = h("span", {}, t("q_unsorted"));
+  if (p.state === "discarded") where = h("span", {}, t("hidden_duplicate"));
   return h("a", { class: "shot", href: `#/page/${p.id}` },
     p.ready ? h("img", { src: imageUrl(p.id, "thumb"), alt: "", loading: "lazy" }) : h("i", { class: "blank" }), where,
     p.ready && incomplete(p) && h("span", { class: "bad" }, t(`whole_${p.whole}_short`)),
     p.ready && p.whole === "yes" && h("span", { class: "good" }, t("whole_yes")));
+}
+
+/** Why Ollama didn't read, and when it is asked again. */
+function problem(key) {
+  const next = new Date((state.next_try ?? 0) * 1000);
+  if (next <= new Date()) return t(`problem_${key}`);
+  return `${t(`problem_${key}`)} ${t("next_try", { time: next.toLocaleTimeString(language(), { hour: "2-digit", minute: "2-digit" }) })}`;
+}
+
+/** Ask, then delete a photo that is in no notebook. */
+function deleteButton(path, done) {
+  return h("button", { class: "quiet bad", onclick: () => {
+    const box = dialog(t("delete_photo"), h("p", {}, t("delete_sure")), h("div", { class: "actions" },
+      h("button", { class: "primary", onclick: act(async () => {
+        await api("DELETE", path);
+        box.close();
+        toast(t("deleted"));
+        await done();
+      }) }, t("delete_yes")),
+      h("button", { onclick: () => box.close() }, t("delete_no"))));
+  } }, t("delete_photo"));
 }
 
 // ---------- choosing and filing ----------
@@ -512,6 +534,7 @@ function question(p) {
   const candidates = (q.candidates ?? []).map(notebook).filter(Boolean);
   const other = h("button", { onclick: () => chooseNotebook(p.id, q.number ?? p.number, done) }, t("other_notebook"));
   const later = h("button", { class: "quiet", onclick: act(async () => { await api("POST", `versions/${p.id}/unsort`); done(); }) }, t("later"));
+  const remove = p.state === "filed" ? null : deleteButton(`versions/${p.id}`, done);
   const body = h("div", { class: "stack" });
 
   if (p.state === "filed") {
@@ -519,12 +542,12 @@ function question(p) {
       h("div", { class: "actions" }, h("button", { class: "primary", onclick: act(async () => { await api("POST", `versions/${p.id}/confirm`); done(); }) }, t("yes_right")), other));
   } else if (q.kind === "taken" && candidates.length) {
     add(body, h("h2", {}, tag(candidates[0].code), " ", t("q_taken", { n: q.number })), h("p", {}, t(q.alike ? "q_taken_alike" : "q_taken_other")),
-      taken(p.id, q.existing, candidates[0].id, q.number, done), h("div", { class: "actions" }, other, later));
+      taken(p.id, q.existing, candidates[0].id, q.number, done), h("div", { class: "actions" }, other, later, remove));
     card.append(body);
     return card;
   } else if (q.kind === "new") {
     add(body, h("h2", {}, t("q_new", { code: q.code })), h("p", {}, t("q_new_sub")),
-      h("div", { class: "actions" }, h("button", { class: "primary", onclick: () => notebookForm({ code: q.code }) }, t("register", { code: q.code })), other, later));
+      h("div", { class: "actions" }, h("button", { class: "primary", onclick: () => notebookForm({ code: q.code }) }, t("register", { code: q.code })), other, later, remove));
   } else {
     const which = q.kind === "which";
     const number = numberInput(q.number);
@@ -532,7 +555,7 @@ function question(p) {
     if (candidates.length) {
       add(body, field(t("page_number"), number), covers(candidates, (n) => fileAs(p.id, n.id, Number(number.value), done)));
     }
-    add(body, h("div", { class: "actions" }, other, which ? later : null));
+    add(body, h("div", { class: "actions" }, other, which ? later : null, remove));
   }
   card.append(h("a", { class: "photo", href: `#/page/${p.id}` }, p.ready && h("img", { src: imageUrl(p.id, "color"), alt: "", loading: "lazy" })), body);
   return card;
@@ -749,7 +772,7 @@ function writing(id, first, onLine) {
     const box = words;
     const reading = text && ["queued", "running"].includes(text.state);
     if (!text || reading) {
-      return box.replaceChildren(h("h2", {}, t("text")), h("p", { class: "muted" }, t(text?.error?.startsWith("ollama") ? `problem_${text.error}` : "text_reading")));
+      return box.replaceChildren(h("h2", {}, t("text")), h("p", { class: "muted" }, text?.error?.startsWith("ollama") ? problem(text.error) : t("text_reading")));
     }
     const area = h("textarea", { rows: String(Math.min(24, Math.max(5, text.text.split("\n").length + 1))), "aria-label": t("text"), spellcheck: "false" });
     area.value = text.text;
@@ -801,7 +824,7 @@ const LISTS = ["keywords", "names", "dates", "todos"];
 /** What the page is about: found by a model, or written by the user. */
 function about(id, text, done) {
   const d = text.digest;
-  if (!d) return h("p", { class: "muted" }, t("about_waiting"));
+  if (!d) return h("p", { class: "muted" }, text.error?.startsWith("ollama") ? problem(text.error) : t("about_waiting"));
   const edit = () => {
     const input = { title: h("input", { value: d.title }), summary: h("textarea", { rows: "3" }) };
     input.summary.value = d.summary;
@@ -871,7 +894,7 @@ async function pageView(id) {
   const view = h("section", { class: "page", "data-wide": "1" },
     h("div", {}, tabs, picture),
     h("div", { class: "stack" },
-      filed ? h("h1", {}, h("a", { href: `#/notebook/${p.notebook}` }, tag(pageLabel(p.code, p.number))), " ", p.title) : h("h1", {}, t(p.state === "pending" ? "processing" : p.state === "review" ? "review" : "q_unsorted")),
+      filed ? h("h1", {}, h("a", { href: `#/notebook/${p.notebook}` }, tag(pageLabel(p.code, p.number))), " ", p.title) : h("h1", {}, t(p.state === "pending" ? "processing" : p.state === "review" ? "review" : p.state === "discarded" ? "hidden_duplicate" : "q_unsorted")),
       h("p", { class: "muted" }, t("photographed", { date })),
       h("div", { class: "actions" },
         h("button", { class: "primary", onclick: () => chooseNotebook(id, p.number ?? p.question?.number, async () => { await tick(); show(); }) }, t(filed ? "move" : "choose_notebook")),
@@ -883,7 +906,8 @@ async function pageView(id) {
         }) }, t("find_edges")),
         p.ready && h("button", { onclick: () => exportPages({ pages: [id] }, 1, pageLabel(p.code, p.number) || "page") }, t("export")),
         h("button", { class: "quiet", onclick: () => adjust(p) }, t("adjust")),
-        filed && h("button", { onclick: act(async () => { await api("POST", `versions/${id}/unsort`); toast(t("undone")); await tick(); show(); }) }, t("undo"))),
+        filed && h("button", { onclick: act(async () => { await api("POST", `versions/${id}/unsort`); toast(t("undone")); await tick(); show(); }) }, t("undo")),
+        !filed && deleteButton(`versions/${id}`, async () => { await tick(); location.hash = "#/review"; })),
       incomplete(p) && h("div", { class: "notice stack" }, h("p", {}, t(`whole_${p.whole}`)), h("div", { class: "actions" },
         h("a", { class: "button", href: "#/capture" }, t("retake")),
         h("button", { onclick: act(async () => { await api("POST", `versions/${id}/whole`); show(); }) }, t("whole_fine")))),

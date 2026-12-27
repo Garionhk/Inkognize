@@ -172,6 +172,15 @@ const SCHEMA_5: &str = "ALTER TABLE captures ADD COLUMN sheet INTEGER;";
 /// Texts that wait for their digest, as a condition on `texts t`.
 const NO_DIGEST: &str = "t.state = 'done' AND t.digest IS NULL AND t.text <> '' AND t.digest_tries < 6 AND t.digest_after <= unixepoch()";
 
+/// A text nobody has summed up yet, due or not.
+const UNSUMMED: &str = "state = 'done' AND digest IS NULL AND text <> '' AND digest_tries < 6";
+
+/// Seconds until Ollama is asked again when it didn't answer.
+const OLLAMA_PAUSE: i64 = 15 * 60;
+
+/// Pages whose text can be read: cleaned, and not a hidden duplicate.
+const READABLE: &str = "version IN (SELECT id FROM page_versions WHERE color IS NOT NULL AND state <> 'discarded')";
+
 /// Seconds for a page while nothing was measured yet.
 const FIRST_GUESS: f64 = 6.0;
 
@@ -339,7 +348,7 @@ impl Vault {
         result
     }
 
-    /// Delete derived files that were replaced. Never called for originals.
+    /// Delete derived files that were replaced, or a photo the user deleted.
     fn drop_files(&self, ids: &[String]) {
         for id in ids {
             let gone = self.db().execute("DELETE FROM files WHERE id = ?1", [id]);
@@ -546,7 +555,13 @@ impl Vault {
     /// Add a photo, or every page of a PDF. Returns the first capture.
     pub fn add_captures(&self, client_id: &str, spread: bool, batch: Option<NotebookId>, mime: &'static str, bytes: &[u8], sheets: Option<u32>) -> Result<i64> {
         let existing = |db: &Connection| {
-            db.query_row("SELECT id FROM captures WHERE client_id = ?1", [client_id], |r| r.get(0)).optional()
+            // The first page of a PDF may have been deleted.
+            db.query_row(
+                "SELECT id FROM captures WHERE client_id = ?1 OR substr(client_id, 1, length(?1) + 1) = ?1 || '/' ORDER BY id LIMIT 1",
+                [client_id],
+                |r| r.get(0),
+            )
+            .optional()
         };
         let found = existing(&self.db())?;
         if let Some(id) = found {
@@ -599,6 +614,13 @@ impl Vault {
                 "UPDATE jobs SET state = 'done', error = NULL WHERE capture = ?1 AND run = ?2 AND state = 'running'",
                 [id, run],
             )?,
+            Err(JobError::Later(key)) if no_answer(key) => {
+                db.execute(
+                    "UPDATE jobs SET state = 'queued' WHERE capture = ?1 AND run = ?2 AND state = 'running'",
+                    [id, run],
+                )?;
+                pause(&db, key)?
+            }
             // 15 s, 30 s, 1 min ... up to 5 min.
             Err(JobError::Later(key)) => db.execute(
                 "UPDATE jobs SET state = 'queued', error = ?3,
@@ -611,6 +633,16 @@ impl Vault {
                 params![id, run, key],
             )?,
         };
+        Ok(())
+    }
+
+    /// Ollama is back: go on with everything that waited for it.
+    pub fn ollama_answered(&self) -> Result<()> {
+        self.db().execute_batch(
+            "UPDATE jobs SET error = NULL, run_after = 0 WHERE state = 'queued' AND error IN ('ollama','ollama_busy');
+             UPDATE texts SET error = NULL, run_after = 0, digest_after = 0
+             WHERE state IN ('queued','done') AND error IN ('ollama','ollama_busy');",
+        )?;
         Ok(())
     }
 
@@ -667,6 +699,13 @@ impl Vault {
                  WHERE version = ?1 AND run = ?2 AND state = 'running' AND NOT by_user",
                 params![version, run, text, model, seconds],
             )?,
+            Err(JobError::Later(key)) if no_answer(key) => {
+                db.execute(
+                    "UPDATE texts SET state = 'queued' WHERE version = ?1 AND run = ?2 AND state = 'running'",
+                    [version, run],
+                )?;
+                pause(&db, key)?
+            }
             Err(JobError::Later(key)) => db.execute(
                 "UPDATE texts SET state = 'queued', error = ?3,
                         run_after = unixepoch() + min(300, 15 << min(attempts - 1, 5))
@@ -693,14 +732,16 @@ impl Vault {
     }
 
     /// `text` is what the digest was made from. If it changed, nothing happens.
-    pub fn finish_digest_job(&self, version: i64, text: &str, seconds: f64, digest: Option<&Digest>) -> Result<()> {
+    pub fn finish_digest_job(&self, version: i64, text: &str, seconds: f64, outcome: std::result::Result<Digest, JobError>) -> Result<()> {
         let db = self.db();
-        match digest {
-            Some(digest) => db.execute(
-                "UPDATE texts SET digest = ?3, seconds = seconds + ?4 WHERE version = ?1 AND text = ?2 AND digest IS NULL",
-                params![version, text, serde_json::to_string(digest)?, seconds],
+        match outcome {
+            Ok(digest) => db.execute(
+                "UPDATE texts SET digest = ?3, error = NULL, seconds = seconds + ?4 WHERE version = ?1 AND text = ?2 AND digest IS NULL",
+                params![version, text, serde_json::to_string(&digest)?, seconds],
             )?,
-            None => db.execute(
+            // Doesn't count as a try.
+            Err(JobError::Later(key)) if no_answer(key) => pause(&db, key)?,
+            Err(_) => db.execute(
                 "UPDATE texts SET digest_tries = digest_tries + 1, digest_after = unixepoch() + (15 << digest_tries) WHERE version = ?1",
                 [version],
             )?,
@@ -842,11 +883,24 @@ impl Vault {
         let default = self.setting("text_model", crate::worker::DEFAULT_MODEL)?;
         let db = self.db();
         let (each, _) = page_seconds(&db, &default)?;
+        // Why reading waits, and when it goes on.
+        let problem: Option<(String, i64)> = db
+            .query_row(
+                &format!(
+                    "SELECT error, after FROM (
+                         SELECT error, run_after AS after FROM jobs WHERE state = 'queued'
+                         UNION ALL SELECT error, run_after FROM texts WHERE state = 'queued' AND {READABLE}
+                         UNION ALL SELECT error, digest_after FROM texts WHERE {UNSUMMED} AND {READABLE})
+                     WHERE error IS NOT NULL ORDER BY after LIMIT 1"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (problem, next_try) = problem.unzip();
         Ok(db.query_row(
             "SELECT (SELECT count(*) FROM jobs WHERE state IN ('queued','running')),
                     (SELECT count(*) FROM jobs WHERE state = 'failed'),
-                    (SELECT error FROM (SELECT state, error FROM jobs UNION ALL SELECT state, error FROM texts)
-                     WHERE state = 'queued' AND error IS NOT NULL LIMIT 1),
                     (SELECT count(*) FROM page_versions WHERE state IN ('review','unsorted') OR state = 'filed' AND check_me),
                     count(*), coalesce(sum(t.model IS NOT NULL), 0)
              FROM texts t JOIN page_versions v ON v.id = t.version
@@ -854,10 +908,10 @@ impl Vault {
             [],
             |r| {
                 Ok(json!({
-                    "reading": r.get::<_, i64>(4)?, "again": r.get::<_, i64>(5)?,
-                    "reading_seconds": r.get::<_, i64>(4)? as f64 * each,
+                    "reading": r.get::<_, i64>(3)?, "again": r.get::<_, i64>(4)?,
+                    "reading_seconds": r.get::<_, i64>(3)? as f64 * each,
                     "waiting": r.get::<_, i64>(0)?, "failed": r.get::<_, i64>(1)?,
-                    "problem": r.get::<_, Option<String>>(2)?, "review": r.get::<_, i64>(3)?,
+                    "problem": problem, "next_try": next_try, "review": r.get::<_, i64>(2)?,
                 }))
             },
         )?)
@@ -1281,6 +1335,40 @@ impl Vault {
         self.set_aside(id, "discarded", true, reasons)
     }
 
+    /// Delete a page that is in no notebook, for good. Its photo goes too,
+    /// unless another page comes from it.
+    pub fn delete_page(&self, id: i64) -> Result<()> {
+        let files = self.atomic(|tx| {
+            let (capture, page): (i64, Option<i64>) =
+                tx.query_row("SELECT capture, page FROM page_versions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            // It may have been filed since the user looked.
+            if page.is_some() {
+                return Err(Error::Bad("in_notebook"));
+            }
+            let mut files = image_files(tx, id)?;
+            tx.execute("DELETE FROM decisions WHERE version = ?1", [id])?;
+            tx.execute("DELETE FROM texts WHERE version = ?1", [id])?;
+            tx.execute("DELETE FROM page_versions WHERE id = ?1", [id])?;
+            files.extend(remove_capture(tx, capture)?);
+            Ok(files)
+        })?;
+        self.drop_files(&files);
+        Ok(())
+    }
+
+    /// Delete a photo in which no page was found, such as an unreadable one.
+    pub fn delete_photo(&self, capture: i64) -> Result<()> {
+        let files = self.atomic(|tx| {
+            tx.query_row("SELECT 1 FROM captures WHERE id = ?1", [capture], |_| Ok(()))?;
+            if tx.query_row("SELECT EXISTS (SELECT 1 FROM page_versions WHERE capture = ?1)", [capture], |r| r.get(0))? {
+                return Err(Error::Bad("has_pages"));
+            }
+            remove_capture(tx, capture)
+        })?;
+        self.drop_files(files.as_slice());
+        Ok(())
+    }
+
     fn set_aside(&self, id: i64, state: &str, by_user: bool, reasons: &[Reason]) -> Result<()> {
         self.atomic(|tx| {
             let old: String = tx.query_row("SELECT state FROM page_versions WHERE id = ?1", [id], |r| r.get(0))?;
@@ -1305,6 +1393,19 @@ impl Vault {
 pub enum JobError {
     Later(&'static str),
     Never(&'static str),
+}
+
+/// Whether asking about another page would fail just the same.
+fn no_answer(key: &str) -> bool {
+    matches!(key, "ollama" | "ollama_busy")
+}
+
+/// Let everything that needs Ollama wait, so it is asked once and not for each page.
+fn pause(db: &Connection, key: &str) -> rusqlite::Result<usize> {
+    let after = format!("unixepoch() + {OLLAMA_PAUSE}");
+    Ok(db.execute(&format!("UPDATE jobs SET error = ?1, run_after = {after} WHERE state = 'queued' AND cleaned"), [key])?
+        + db.execute(&format!("UPDATE texts SET error = ?1, run_after = {after} WHERE state = 'queued' AND {READABLE}"), [key])?
+        + db.execute(&format!("UPDATE texts SET error = ?1, digest_after = {after} WHERE {UNSUMMED} AND {READABLE}"), [key])?)
 }
 
 /// How long this model needs for a page on this computer, from the last pages
@@ -1334,6 +1435,19 @@ fn image_files(tx: &Transaction, id: i64) -> Result<Vec<String>> {
         |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
     )?;
     Ok(files.into_iter().flatten().collect())
+}
+
+/// Remove a photo that has no pages left. Returns its file, if nothing else
+/// needs it: the pages of a PDF share one.
+fn remove_capture(tx: &Transaction, capture: i64) -> Result<Vec<String>> {
+    if tx.query_row("SELECT EXISTS (SELECT 1 FROM page_versions WHERE capture = ?1)", [capture], |r| r.get(0))? {
+        return Ok(Vec::new());
+    }
+    let original: String = tx.query_row("SELECT original FROM captures WHERE id = ?1", [capture], |r| r.get(0))?;
+    tx.execute("DELETE FROM jobs WHERE capture = ?1", [capture])?;
+    tx.execute("DELETE FROM captures WHERE id = ?1", [capture])?;
+    let shared: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM captures WHERE original = ?1)", [&original], |r| r.get(0))?;
+    Ok(if shared { Vec::new() } else { vec![original] })
 }
 
 /// Take a version out of its page. An older version becomes current again,

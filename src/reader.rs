@@ -17,13 +17,19 @@ use crate::{
 pub enum ReadError {
     /// Ollama is there, but works for another program.
     Busy,
+    /// Nobody answers at that address.
+    Away(String),
+    /// Ollama answered, but not with a result.
     Failed(String),
 }
 
 impl From<ureq::Error> for ReadError {
     fn from(e: ureq::Error) -> Self {
         match e {
-            ureq::Error::Timeout(ureq::Timeout::Connect) => Self::Failed("no connection".into()),
+            ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve)
+            | ureq::Error::Io(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound => Self::Away(e.to_string()),
             ureq::Error::Timeout(_) | ureq::Error::StatusCode(503) => Self::Busy,
             e => Self::Failed(e.to_string()),
         }
@@ -236,6 +242,26 @@ fn tidy(answer: &str, cut_off: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_ollama_is_away_and_an_error_is_not() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ollama = Ollama::new(&format!("http://{}", listener.local_addr().unwrap()), "m");
+        let server = std::thread::spawn(move || {
+            for status in ["404 Not Found", "503 Service Unavailable"] {
+                let mut stream = listener.accept().unwrap().0;
+                // All of the request. Hanging up earlier would look like a lost connection.
+                stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        assert!(matches!(ollama.sum_up("buy ink"), Err(ReadError::Failed(_))));
+        assert_eq!(ollama.sum_up("buy ink"), Err(ReadError::Busy));
+        server.join().unwrap(); // Closes the port.
+        assert!(matches!(ollama.sum_up("buy ink"), Err(ReadError::Away(_))));
+    }
 
     #[test]
     fn answers_are_tidied() {

@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -279,10 +279,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/notebooks/{id}", get(notebook_pages).patch(update_notebook))
         .route("/api/notebooks/{id}/{photo}", put(set_notebook_photo).get(notebook_photo))
         .route("/api/captures", post(capture))
+        .route("/api/captures/{id}", delete(delete_photo))
         .route("/api/recent", get(recent))
         .route("/api/retry", post(retry))
         .route("/api/review", get(review))
-        .route("/api/versions/{id}", get(version))
+        .route("/api/versions/{id}", get(version).delete(delete_page))
         .route("/api/versions/{id}/image/{kind}", get(version_image))
         .route("/api/versions/{id}/file", post(file_version))
         .route("/api/versions/{id}/unsort", post(unsort))
@@ -704,6 +705,22 @@ async fn unsort(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
 async fn discard(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
     blocking(move || {
         vault.discard(id, &[reason_with("you", "duplicate")])?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn delete_page(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.delete_page(id)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn delete_photo(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.delete_photo(id)?;
         Ok(Json(json!({})))
     })
     .await

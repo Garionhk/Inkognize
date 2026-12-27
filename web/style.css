@@ -54,6 +54,7 @@ button:hover { border-color: var(--soft); }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--button); border-color: var(--button); color: var(--on-button); }
 button.quiet { background: none; border-color: transparent; color: var(--soft); }
+button.quiet.bad { color: var(--seal); }
 input:not([type=file]), select { width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); }
 .field { display: grid; gap: 4px; width: 100%; max-width: 420px; }
 .field > span { font-weight: 600; }
