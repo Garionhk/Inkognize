@@ -7,6 +7,7 @@ pub mod decide;
 pub mod export;
 pub mod imaging;
 pub mod reader;
+pub mod ink;
 pub mod lines;
 pub mod pdf;
 pub mod probe;

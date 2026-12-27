@@ -101,6 +101,8 @@ password: a short one made while testing stays valid until then.
   are never filed because of that alone. In a spread, the facing page also gives the page number
 - Export of pages or whole notebooks: PDF (scan, vector or typed), SVG, Markdown, Word. PDFs need a
   Chinese font on the PC, which Windows has
+- Vector files keep the colors of your pens. In an SVG each pen is a group, so it can be recolored at
+  once. Very light ink, such as a highlighter, is not traced
 - Backup in one encrypted file, checked after writing, and restore
 - Page detection, perspective, fold shadow and light correction, manual corners and rotation
 - Code reading with two independent looks, the filing rules of the plan, Review screen, undo, versions
@@ -143,6 +145,7 @@ handwriting, so they only show that everything runs.
 | `src/search.rs` | Finds words in the text of pages. No I/O |
 | `src/lines.rs` | Finds the lines of writing on a page and matches them with the text |
 | `src/digest.rs` | Titles, summaries, keywords and to-dos, without what a model invents |
+| `src/ink.rs` | Finds the pens used on a page, for colored vector files |
 | `src/export.rs` | PDF, SVG, Markdown and Word files |
 | `src/backup.rs` | Backup and restore |
 | `src/pdf.rs` | Draws the pages of uploaded PDFs |

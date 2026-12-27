@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use image::GrayImage;
+use image::{GrayImage, RgbImage};
 use krilla::{
     Document,
     color::rgb,
@@ -16,12 +16,13 @@ use krilla::{
     text::{Font, TextDirection},
 };
 use serde::Deserialize;
-use vtracer::{ColorImage, Config, Preset, VectorDoc, ir::PathCmd};
+use vtracer::{Color, ColorImage, Config, Pipeline, Preset, VectorDoc, ir::{Paint, PathCmd}};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     digest::Digest,
     error::{Error, Result},
+    ink::Pens,
     lines::Area,
     store::Vault,
 };
@@ -82,6 +83,11 @@ fn contrast(vault: &Vault, page: &Page) -> Result<GrayImage> {
     Ok(image::load_from_memory(&bytes).map_err(failed)?.into_luma8())
 }
 
+fn color(vault: &Vault, page: &Page) -> Result<RgbImage> {
+    let (_, bytes) = vault.read_file(&vault.version_file(page.version, "color")?)?;
+    Ok(image::load_from_memory(&bytes).map_err(failed)?.into_rgb8())
+}
+
 fn tracer() -> Config {
     Config { filter_speckle: 2, simplify: Some(0.8), path_precision: Some(1), ..Config::from_preset(Preset::Bw) }
 }
@@ -92,8 +98,24 @@ fn pixels(image: &GrayImage) -> ColorImage {
     out
 }
 
+/// Trace the ink of each pen on its own, in its color. In an SVG each pen is
+/// a group, so it can be selected or recolored at once.
+fn trace(tracer: &Pipeline, ink: &GrayImage, color: &RgbImage) -> Result<VectorDoc> {
+    let pens = Pens::find(color, ink);
+    let mut out = VectorDoc::new(ink.width(), ink.height());
+    for (pen, &[r, g, b]) in pens.colors.iter().enumerate() {
+        let mut doc = tracer.run(&pixels(&pens.layer(ink, pen))).map_err(failed)?;
+        for shape in &mut doc.shapes {
+            shape.paint = Paint::Solid(Color::new(r, g, b));
+        }
+        out.shapes.append(&mut doc.shapes);
+    }
+    Ok(out)
+}
+
 fn svg(vault: &Vault, page: &Page) -> Result<String> {
-    tracer().build().map_err(failed)?.to_svg(&pixels(&contrast(vault, page)?)).map_err(failed)
+    let tracer = tracer().build().map_err(failed)?;
+    Ok(tracer.writer.write(&trace(&tracer, &contrast(vault, page)?, &color(vault, page)?)?))
 }
 
 fn svgs(vault: &Vault, pages: &[Page]) -> Result<Vec<u8>> {
@@ -109,8 +131,9 @@ fn svgs(vault: &Vault, pages: &[Page]) -> Result<Vec<u8>> {
 
 /// Draw traced ink. One unit is one pixel of the traced image.
 fn draw_ink(surface: &mut Surface, doc: &VectorDoc) {
-    surface.set_fill(Some(fill(rgb::Color::new(0, 0, 0))));
     for shape in &doc.shapes {
+        let color = shape.paint.color();
+        surface.set_fill(Some(fill(rgb::Color::new(color.r, color.g, color.b))));
         let mut path = PathBuilder::new();
         for command in shape.path.subpaths.iter().flat_map(|s| &s.commands) {
             let f = |v: f64| v as f32;
@@ -295,7 +318,7 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
             let (_, jpeg) = vault.read_file(&vault.version_file(page.version, "color")?)?;
             surface.draw_image(Image::from_jpeg(jpeg.to_vec().into(), true).map_err(failed)?, size);
         } else {
-            let doc = tracer.run(&pixels(&ink)).map_err(failed)?;
+            let doc = trace(&tracer, &ink, &color(vault, page)?)?;
             surface.push_transform(&Transform::from_scale(scale, scale));
             draw_ink(&mut surface, &doc);
             surface.pop();
