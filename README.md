@@ -45,6 +45,33 @@ tailscale serve --bg 7420
 
 Then open the `https://…ts.net` address it prints.
 
+## Which model to choose
+
+Inkognize works with any Ollama model that can see pictures. Settings has two choices: one model
+for the page codes, one for the handwriting, which also writes titles, summaries and to-dos.
+
+| | Codes | Handwriting |
+|---|---|---|
+| **Start here**, graphics card with 8 GB or more | `qwen2.5vl:7b` | `qwen2.5vl:7b` |
+| **Better summaries**, 16 GB card and 32 GB memory | `qwen2.5vl:7b` | `qwen4:35b-a3b-q4_K_M` |
+
+Measured on an RTX A4000 (16 GB) with 40 drawn test pages in English, Chinese and both, 16 of them
+faint and crooked. Real handwriting is harder, so try your own pages.
+
+| Model | Size | Per page | Characters wrong | Titles, summaries, to-dos |
+|---|---|---|---|---|
+| `qwen2.5vl:7b` | 6 GB | 3.6 s | 0.2 to 0.6% | Simple. Sometimes left empty on pages in two languages |
+| `huihui_ai/qwen3.5-abliterated:9b` | 6.6 GB | 2.9 s | 0.1 to 0.5% | Uneven, some titles are useless |
+| `qwen4:35b-a3b-q4_K_M` | 36 GB | 8.7 s | 0.7% on the hard pages | Best. Keeps Cantonese and names as written |
+
+- All three read about equally well. The large one is worth it for the summaries, not the reading.
+- `qwen4` needs 45 seconds to over 2 minutes to load and nearly fills 32 GB of memory. The model is
+  unloaded when no page is waiting, so this happens for every batch of photos.
+- Keep the small model for codes: pages are filed sooner, and `qwen4` only loads for the text.
+- A new model is used for new pages. For older ones choose **Read again**; your corrections stay.
+- The app never asks for a translation. A title or summary in a language or script the page doesn't
+  use is discarded.
+
 ## Settings file
 
 `config.txt` is read at start, and written with its explanations if it is missing. `backup_folder` says where backups go; empty means `backups` next to

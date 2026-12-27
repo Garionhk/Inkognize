@@ -65,8 +65,9 @@ impl Ollama {
     pub fn new(url: &str, model: &str) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
-            // The first call may have to load the model.
-            .timeout_global(Some(Duration::from_secs(300)))
+            // The first call may have to load the model. For one that hardly fits
+            // in memory that takes minutes, and giving up would start it again.
+            .timeout_global(Some(Duration::from_secs(900)))
             .build()
             .into();
         Self { agent, url: url.trim_end_matches('/').into(), model: model.into() }
@@ -101,6 +102,8 @@ impl Ollama {
             "model": self.model,
             "messages": [{ "role": "user", "content": prompt }],
             "stream": false,
+            // Copying needs no reasoning, which takes long and uses up the answer's length.
+            "think": false,
             "options": { "temperature": 0, "num_ctx": context, "num_predict": longest },
             // Only a safety net. `unload` frees the memory as soon as work is done.
             "keep_alive": "1m"
@@ -144,8 +147,11 @@ impl Ollama {
             return Ok(Digest::default());
         }
         let start: String = open.chars().take(5000).collect();
+        // Small models translate the page if they get more rules than they need.
         let language = if digest::is_chinese(&open) {
-            "請用繁體中文（香港及台灣用字）書寫 title 和 summary，切勿使用簡體字。"
+            "title 和 summary 用繁體中文書寫，切勿使用簡體字。沿用原文的字詞：粵語保持粵語，不要改寫成書面語；英文字詞保持英文，不要翻譯。"
+        } else if digest::has_chinese(&open) {
+            "Write the title and summary in English. Don't translate Chinese names, dates and words: copy them in Chinese characters."
         } else {
             "Write the title and summary in English."
         };
