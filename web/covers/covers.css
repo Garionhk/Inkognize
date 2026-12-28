@@ -1,0 +1,43 @@
+/* What the cover program adds to the look of Inkognize. */
+body { padding-bottom: 0; }
+#top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; max-width: 1440px; margin: 0 auto; padding: 12px var(--edge); }
+#top strong { font-size: 1.35rem; white-space: nowrap; }
+#top .status { flex: 1; justify-content: flex-start; min-width: 12em; }
+#top select { width: auto; }
+.dot { width: 11px; height: 11px; flex: none; border-radius: 50%; background: var(--seal); }
+.dot.on { background: var(--good); }
+.leaf.left { align-content: start; }
+.leaf.left form { display: grid; gap: 26px; }
+.part { display: grid; gap: 12px; min-width: 0; }
+.part > *, .fields > * { min-width: 0; }
+.field { max-width: none; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
+.fields .all { grid-column: 1 / -1; }
+.size { display: flex; align-items: center; gap: 8px; }
+.styles { display: flex; flex-wrap: wrap; gap: 8px; }
+.styles button { min-height: 40px; padding: 5px 13px; font-size: .95rem; font-weight: 400; }
+.styles [aria-pressed=true] { background: var(--button); color: var(--on-button); }
+.count { width: 110px; }
+details > div { display: grid; gap: 14px; padding-top: 10px; }
+.go { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.go .primary { min-width: 130px; }
+.queue { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.queue li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: center; padding: 10px 8px 10px 14px; border-radius: var(--round); background: var(--tint); }
+.queue p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue small { grid-column: 1; }
+.queue div { grid-area: 1 / 2 / 3; }
+.queue li.now { box-shadow: inset 4px 0 var(--good); }
+.queue li.failed { box-shadow: inset 4px 0 var(--seal); }
+.covers.shelf { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+.covers.shelf > button { justify-items: stretch; align-items: start; font-weight: 400; min-height: 0; }
+.covers.shelf small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; justify-self: start; background: var(--page); }
+.leaf.right .queue p, .leaf.right .queue small { background: none; }
+.leaf.right .empty { background: var(--page); }
+.shown .banner { border-radius: 4px; }
+.shown .none { display: grid; place-items: center; background: var(--tint); }
+.words-used { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (min-width: 860px) {
+  .book:not(.page) .leaves { grid-template-columns: minmax(380px, 5fr) minmax(0, 7fr); }
+  .leaf.left { border-right: 1px solid var(--rule); }
+  #toast { bottom: 24px; }
+}

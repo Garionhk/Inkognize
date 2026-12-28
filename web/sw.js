@@ -1,7 +1,7 @@
-// Keeps the app itself available without a connection, so pages can still be
-// captured. Never stores anything from /api/.
-const NAME = "shell-4";
-const SHELL = ["/", "/app.js", "/text.js", "/dates.js", "/viewer.js", "/camera.js", "/style.css", "/icon.svg", "/manifest.webmanifest"];
+// Keeps the app itself available without a connection, so it can say that the
+// server is off. Never stores anything from /api/.
+const NAME = "shell-9";
+const SHELL = ["/", "/app.js", "/text.js", "/dates.js", "/viewer.js", "/camera.js", "/style.css", "/icon.svg", "/manifest.webmanifest", "/art/garden-wide.webp"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(NAME).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

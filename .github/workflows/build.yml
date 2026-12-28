@@ -1,4 +1,4 @@
-# Tests and builds one executable for each system. The files are at the bottom
+# Tests and builds one executable of each program for each system. The files are at the bottom
 # of the run's page, under Artifacts. A tag such as v0.1.0 also publishes them
 # as a release, which the download links in the README point to.
 name: Build
@@ -22,7 +22,10 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: copy target/release/inkognize.exe Inkognize.exe
+      - run: |
+          copy target/release/inkognize.exe Inkognize.exe
+          copy target/release/inkognize-covers.exe Inkognize-Covers.exe
+          ./Inkognize-Covers.exe --help
       # The finished file must start in an empty folder and answer.
       - shell: bash
         run: |
@@ -32,7 +35,7 @@ jobs:
           curl -sSk https://127.0.0.1:7443/ | grep -i '<title>'
           kill $!
       - uses: actions/upload-artifact@v7
-        with: { name: Inkognize-Windows, path: Inkognize.exe, if-no-files-found: error }
+        with: { name: Inkognize-Windows, path: "Inkognize*.exe", if-no-files-found: error }
 
   linux:
     runs-on: ubuntu-latest
@@ -53,6 +56,9 @@ jobs:
           file Inkognize
           ./Inkognize --help
           tar -czf Inkognize-Linux.tar.gz Inkognize
+          cp target/$TARGET/release/inkognize-covers Inkognize-Covers
+          ./Inkognize-Covers --help
+          tar -czf Inkognize-Covers-Linux.tar.gz Inkognize-Covers
       # The finished file must start in an empty folder and answer.
       - shell: bash
         run: |
@@ -62,7 +68,7 @@ jobs:
           curl -sSk https://127.0.0.1:7443/ | grep -i '<title>'
           kill $!
       - uses: actions/upload-artifact@v7
-        with: { name: Inkognize-Linux, path: Inkognize-Linux.tar.gz, if-no-files-found: error }
+        with: { name: Inkognize-Linux, path: "Inkognize*.tar.gz", if-no-files-found: error }
 
   mac:
     runs-on: macos-latest
@@ -80,6 +86,10 @@ jobs:
           otool -L Inkognize
           ./Inkognize --help
           tar -czf Inkognize-Mac.tar.gz Inkognize
+          lipo -create -output Inkognize-Covers target/{aarch64,x86_64}-apple-darwin/release/inkognize-covers
+          codesign --force --sign - Inkognize-Covers
+          ./Inkognize-Covers --help
+          tar -czf Inkognize-Covers-Mac.tar.gz Inkognize-Covers
       # The finished file must start in an empty folder and answer.
       - shell: bash
         run: |
@@ -89,7 +99,7 @@ jobs:
           curl -sSk https://127.0.0.1:7443/ | grep -i '<title>'
           kill $!
       - uses: actions/upload-artifact@v7
-        with: { name: Inkognize-Mac, path: Inkognize-Mac.tar.gz, if-no-files-found: error }
+        with: { name: Inkognize-Mac, path: "Inkognize*.tar.gz", if-no-files-found: error }
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

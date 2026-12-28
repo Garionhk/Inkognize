@@ -616,48 +616,107 @@ fn every_page_of_a_pdf_becomes_a_page() {
 }
 
 #[test]
-fn only_photos_outside_notebooks_can_be_deleted() {
+fn only_the_trash_deletes_for_good() {
     let folder = Folder::new();
     let vault = folder.vault();
     vault.add_notebook("", None).unwrap();
     let on_disk = || fs::read_dir(folder.0.join("files")).unwrap().count();
+    let page = |id: i64| vault.version_json(id).unwrap();
 
-    // Without a trace: the page, its text and every file.
+    // Hidden everywhere, but nothing is lost.
     let alone = snap(&vault, "alone", &photo(1), None, &[read(&[])]);
-    let page = vault.versions(alone).unwrap()[0].id;
+    let id = vault.versions(alone).unwrap()[0].id;
     assert!(work_text(&vault, "m", &|_| Ok("lamp".into())).unwrap());
+    vault.trash_page(id).unwrap();
     assert_eq!(on_disk(), 4);
-    vault.delete_page(page).unwrap();
-    assert_eq!(on_disk(), 0);
     assert!(found(&vault, "lamp").is_empty());
-    assert!(matches!(vault.delete_page(page), Err(Error::NotFound)));
     assert_eq!(vault.recent_json().unwrap(), serde_json::json!([]));
+    assert_eq!(vault.review_json().unwrap(), serde_json::json!([]));
+    assert_eq!(vault.trash_json().unwrap()["pages"][0]["id"], id);
+    vault.restore_page(id).unwrap();
+    assert_eq!(page(id)["state"], "unsorted");
+    assert_eq!(found(&vault, "lamp").len(), 1);
 
-    // A page in a notebook stays, until it is taken out.
-    let filed = snap(&vault, "filed", &photo(2), None, &[read(&["A01-1"])]);
-    let page = vault.versions(filed).unwrap()[0].id;
-    assert!(matches!(vault.delete_page(page), Err(Error::Bad("in_notebook"))));
-    assert!(vault.delete_photo(filed).is_err());
-    vault.unsort(page, true, &[reason("you")]).unwrap();
-    vault.delete_page(page).unwrap();
+    // Then without a trace: the page, its text and every file.
+    vault.trash_page(id).unwrap();
+    assert_eq!(vault.clean_trash().unwrap(), 0, "its time is not over");
+    assert_eq!(vault.empty_trash(60).unwrap(), 0);
+    assert_eq!(vault.empty_trash(0).unwrap(), 1);
     assert_eq!(on_disk(), 0);
+    assert!(matches!(vault.trash_page(id), Err(Error::NotFound)));
+    assert!(matches!(vault.restore_page(id), Err(Error::NotFound)));
 
     // Two pages in one photo: it stays for the page that is left.
     let both = snap(&vault, "both", &open_book(3), None, &[read(&["A01-4"]), read(&["A01-5"])]);
     let [left, right] = [0, 1].map(|n| vault.versions(both).unwrap()[n].id);
-    vault.unsort(left, true, &[reason("you")]).unwrap();
-    vault.delete_page(left).unwrap();
+    vault.trash_page(left).unwrap();
+    vault.empty_trash(0).unwrap();
     assert!(vault.read_file(&vault.version_file(right, "original").unwrap()).is_ok());
     assert_eq!(vault.versions(both).unwrap().len(), 1);
 
     // The pages of a PDF share a file. Its first page may be gone when it is sent again.
     let before = on_disk();
-    let first = vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2), None).unwrap();
-    vault.delete_photo(first).unwrap();
+    let send = || vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2), None).unwrap();
+    let first = send();
+    vault.trash_photo(first).unwrap();
+    vault.retry_jobs().unwrap();
+    assert_eq!(vault.take_job(Stage::Clean).unwrap().unwrap().id, first + 1, "a photo in the trash is not read");
+    vault.empty_trash(0).unwrap();
     assert_eq!(on_disk(), before + 1);
-    assert_eq!(vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2), None).unwrap(), first + 1);
-    vault.delete_photo(first + 1).unwrap();
+    assert_eq!(send(), first + 1);
+    vault.trash_photo(first + 1).unwrap();
+    vault.restore_photo(first + 1).unwrap();
+    assert_eq!(vault.empty_trash(0).unwrap(), 0);
+    vault.trash_photo(first + 1).unwrap();
+    vault.empty_trash(0).unwrap();
     assert_eq!(on_disk(), before);
+}
+
+#[test]
+fn a_page_goes_back_to_its_place_from_the_trash() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let book = vault.add_notebook("", None).unwrap();
+    let page = |id: i64| {
+        let v = vault.version_json(id).unwrap();
+        (v["state"].as_str().unwrap().to_owned(), v["number"].as_i64(), v["suffix"].as_str().unwrap_or("-").to_owned())
+    };
+    let at = |n, s: &str| ("filed".to_owned(), Some(n), s.to_owned());
+    let one = |name: &str, seed| {
+        let capture = snap(&vault, name, &photo(seed), None, &[read(&[])]);
+        vault.versions(capture).unwrap()[0].id
+    };
+    let file = |id, taken| vault.file(id, book, Some(7), taken, true, false, &[reason("you")]).unwrap();
+
+    let first = one("a", 1);
+    file(first, Taken::Ask);
+    vault.trash_page(first).unwrap();
+    assert_eq!(vault.version_json(first).unwrap()["was"]["number"], 7);
+    vault.restore_page(first).unwrap();
+    assert_eq!(page(first), at(7, ""));
+
+    // Another page has the number meanwhile: neither replaces the other.
+    vault.trash_page(first).unwrap();
+    let second = one("b", 2);
+    file(second, Taken::Ask);
+    vault.restore_page(first).unwrap();
+    assert_eq!([page(first), page(second)], [at(7, "a"), at(7, "")]);
+
+    // A newer photo of the same page: the older one shows until it is back.
+    let third = one("c", 3);
+    file(third, Taken::NewVersion);
+    let current = || vault.version_json(second).unwrap()["current"].as_bool().unwrap();
+    assert!(!current());
+    vault.trash_page(third).unwrap();
+    assert!(current());
+    vault.restore_page(third).unwrap();
+    assert!(!current());
+    assert_eq!(page(third), at(7, ""));
+
+    // Filed from another device while it was in the trash.
+    vault.trash_page(third).unwrap();
+    file(third, Taken::NewVersion);
+    assert_eq!(vault.empty_trash(0).unwrap(), 0);
 }
 
 #[test]
@@ -669,7 +728,8 @@ fn deleting_during_work_does_not_stop_the_other_page() {
     let job = clean_next(&vault);
     let [left, right] = [0, 1].map(|n| vault.versions(id).unwrap()[n].id);
     let outcome = read_and_file(&vault, &job, &|_, _| {
-        let _ = vault.delete_page(left);
+        let _ = vault.trash_page(left);
+        vault.empty_trash(0).unwrap();
         Ok(read(&["A01-5"]))
     });
     assert_eq!(outcome, Err(JobError::Later("page_deleted")));
@@ -770,4 +830,18 @@ fn a_chosen_cover_is_kept() {
     let keys = VaultFile::load(&folder.0.join("vault.json")).unwrap().unlock("correct horse").unwrap();
     let vault = Vault::open(&folder.0, keys).unwrap();
     assert_eq!((look(&vault)["style"]["art"].as_str(), look(&vault)["style"]["title"].as_str()), (Some("night"), Some("#8c2f1d")));
+}
+
+#[test]
+fn a_new_cover_replaces_the_banner_of_the_one_before() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let a = vault.add_notebook("one", None).unwrap();
+    let banner = || vault.notebooks_json().unwrap()[0]["banner"].clone();
+    vault.set_cover(a, &photo(1)).unwrap();
+    vault.set_banner(a, &photo(2)).unwrap();
+    let file = banner().as_str().unwrap().to_owned();
+    assert_eq!(vault.notebook_photo(a, "banner").unwrap(), file);
+    vault.set_cover(a, &photo(3)).unwrap();
+    assert!(banner().is_null() && vault.read_file(&file).is_err());
 }

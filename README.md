@@ -85,12 +85,25 @@ the program. `normal_security` has two values:
 Without the file, it is `true`. After switching back to `true`, set up again or change the
 password: a short one made while testing stays valid until then.
 
+## Inkognize Covers
+
+A second program that only paints covers, as a web page in the same look. It never touches the notes.
+It needs [ComfyUI](https://www.comfy.org) with Krea 2, Z-Image, Flux 3 Klein or Qwen Image 2.1, or a
+workflow of your own that was exported with "Export (API)".
+
+Start `Inkognize-Covers.exe`; it opens http://127.0.0.1:7430. Covers are kept in the folder `covers`
+next to it. To use one, press "Use my own picture" in Inkognize and choose the cover and its banner
+together. With `--other-devices`, phones and other computers in the network can open it too, without a
+password. Build it with `cargo build --release --bin inkognize-covers`.
+
 ## What works now (Phases 1 to 4 of the plan)
 
 - Password, second password for when the first is forgotten, encrypted database and image files, auto-lock
 - Notebook registration with codes, covers and paper look
+- 26 covers to choose from, your own picture, or a new one painted by ComfyUI on the same PC. The app
+  works without ComfyUI. The graphics card is never used by ComfyUI and Ollama at the same time by the app
 - Upload of JPEG, PNG, WebP, HEIC and PDF. Every page of a PDF is filed like a photo, up to 500 pages
-- Camera or upload, single page or spread, capture into one notebook, photos wait on the phone when offline
+- Camera or upload, single page or spread, capture into one notebook, photos go straight to the PC and are not stored on the phone
 - An open spread is split at the fold, also when the phone saved the photo lying on its side
 - The server finds the page edges, also on light tables and under a finger, and says when a page is cut off
 - Handwriting read by Ollama in the background, corrected by hand, never overwritten after a correction
@@ -106,8 +119,9 @@ password: a short one made while testing stays valid until then.
   Chinese font on the PC, which Windows has
 - Vector files keep the colors of your pens. In an SVG each pen is a group, so it can be recolored at
   once. Very light ink, such as a highlighter, is not traced
-- Deleting photos that are in no notebook, for good and after a question. Pages in a notebook have to be
-  taken out first. Older backups still contain a deleted photo
+- A trash: deleted pages and photos wait there and can be put back in their old place. Only emptying it
+  deletes for good, by hand or by itself after 30 days (other times, or never, in Settings). Older backups
+  still contain a deleted photo
 - Backup in one encrypted file, checked after writing, and restore
 - Page detection, perspective, fold shadow and light correction, manual corners and rotation
 - Code reading with two independent looks, the filing rules of the plan, Review screen, undo, versions

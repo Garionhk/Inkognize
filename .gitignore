@@ -1,6 +1,7 @@
 /target
 /Inkognize*.exe
 /dist
+/Covers
 /config.txt
 /.claude
 /data

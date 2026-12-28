@@ -31,6 +31,7 @@ use crate::{
     decide::{reason, reason_with},
     error::{Error, Result},
     imaging::{self, Quad},
+    paint::{self, Comfy, Painting, Problem},
     pdf,
     reader::Ollama,
     search,
@@ -55,6 +56,27 @@ pub struct App {
     sessions: Mutex<HashMap<String, Instant>>,
     login: Mutex<Login>,
     backup: Mutex<Backup>,
+    easel: Mutex<Easel>,
+}
+
+/// The cover being painted, or the last one. Only kept in memory, until the app locks.
+#[derive(Default)]
+struct Easel {
+    id: i64,
+    state: Paint,
+    text: String,
+    painting: Option<Painting>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Paint {
+    #[default]
+    Idle,
+    Waiting,
+    Painting,
+    Done,
+    Failed(Problem),
 }
 
 /// The backup being made, or how the last one ended.
@@ -78,7 +100,7 @@ type Shared = State<Arc<App>>;
 
 impl App {
     pub fn new(dir: PathBuf, config: Config) -> Arc<Self> {
-        Arc::new(Self { dir, config, vault: RwLock::default(), closing: Mutex::default(), sessions: Mutex::default(), login: Mutex::default(), backup: Mutex::default() })
+        Arc::new(Self { dir, config, vault: RwLock::default(), closing: Mutex::default(), sessions: Mutex::default(), login: Mutex::default(), backup: Mutex::default(), easel: Mutex::default() })
     }
 
     fn vault_path(&self) -> PathBuf {
@@ -119,6 +141,7 @@ impl App {
     pub fn lock(&self) {
         self.sessions.lock().unwrap().clear();
         *self.vault.write().unwrap() = None;
+        *self.easel.lock().unwrap() = Easel::default();
     }
 
     fn lock_when_idle(&self) {
@@ -149,7 +172,18 @@ pub fn run_cleaner(app: &App) {
 pub fn run_reader(app: &App) {
     let mut used: Option<Ollama> = None;
     let mut last_check = Instant::now();
+    let mut trash_check: Option<Instant> = None;
     loop {
+        // Someone waits for a cover, so it comes before the next page. Never
+        // together with Ollama: both need the graphics card.
+        if app.easel.lock().unwrap().state == Paint::Waiting {
+            if let Some(ollama) = used.take()
+                && let Err(e) = ollama.unload()
+            {
+                eprintln!("Ollama did not unload its model: {e}");
+            }
+            paint_cover(app);
+        }
         // Asked before the job, since locking may take the vault away meanwhile.
         let codes = app.current().and_then(|vault| worker::ollama(&vault).ok());
         let text = app.current().and_then(|vault| worker::text_ollama(&vault).ok());
@@ -192,9 +226,42 @@ pub fn run_reader(app: &App) {
         if last_check.elapsed() > Duration::from_secs(20) {
             last_check = Instant::now();
             app.lock_when_idle();
+            if let Some(vault) = app.current()
+                && trash_check.is_none_or(|t| t.elapsed() > Duration::from_secs(3600))
+            {
+                trash_check = Some(Instant::now());
+                match vault.clean_trash() {
+                    Ok(0) => {}
+                    Ok(n) => println!("Deleted from the trash, since its time was over: {n}"),
+                    Err(e) => eprintln!("trash: {e}"),
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+fn paint_cover(app: &App) {
+    let Some(comfy) = app.current().and_then(|vault| comfy(&vault).ok()) else { return };
+    let (id, text) = {
+        let mut easel = app.easel.lock().unwrap();
+        easel.state = Paint::Painting;
+        (easel.id, easel.text.clone())
+    };
+    let result = comfy.paint(&text, u32::from_le_bytes(random()));
+    let mut easel = app.easel.lock().unwrap();
+    // Locked meanwhile: nothing may stay.
+    if easel.id != id {
+        return;
+    }
+    match result {
+        Ok(painting) => (easel.state, easel.painting) = (Paint::Done, Some(painting)),
+        Err(problem) => easel.state = Paint::Failed(problem),
+    }
+}
+
+fn comfy(vault: &Vault) -> Result<Comfy> {
+    Ok(Comfy::new(&vault.setting("comfy_url", paint::DEFAULT_URL)?))
 }
 
 /// Remember the model in use, and unload the one before if it is another.
@@ -281,8 +348,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/notebooks", get(notebooks).post(add_notebook))
         .route("/api/notebooks/{id}", get(notebook_pages).patch(update_notebook))
         .route("/api/notebooks/{id}/{photo}", put(set_notebook_photo).get(notebook_photo))
+        .route("/api/paint", get(paint_state).post(start_paint))
+        .route("/api/paint/{id}/{which}", get(painted))
         .route("/api/captures", post(capture))
         .route("/api/captures/{id}", delete(delete_photo))
+        .route("/api/captures/{id}/restore", post(restore_photo))
+        .route("/api/versions/{id}/restore", post(restore_page))
+        .route("/api/trash", get(trash).post(set_trash_days).delete(empty_trash))
         .route("/api/recent", get(recent))
         .route("/api/retry", post(retry))
         .route("/api/review", get(review))
@@ -336,6 +408,13 @@ async fn art(Path(name): Path<String>) -> Response {
     let picture = pictures!(
         "garden.webp" "garden-wide.webp" "work.webp" "work-wide.webp" "ideas.webp" "ideas-wide.webp"
         "taipei.webp" "taipei-wide.webp" "recipes.webp" "recipes-wide.webp" "night.webp" "night-wide.webp"
+        "fuji.webp" "fuji-wide.webp" "cranes.webp" "cranes-wide.webp" "blossom.webp" "blossom-wide.webp"
+        "bamboo.webp" "bamboo-wide.webp" "koi.webp" "koi-wide.webp" "harbor.webp" "harbor-wide.webp"
+        "desert.webp" "desert-wide.webp" "pines.webp" "pines-wide.webp" "maple.webp" "maple-wide.webp"
+        "snow.webp" "snow-wide.webp" "mushrooms.webp" "mushrooms-wide.webp" "meadow.webp" "meadow-wide.webp"
+        "reef.webp" "reef-wide.webp" "whale.webp" "whale-wide.webp" "planets.webp" "planets-wide.webp"
+        "shapes.webp" "shapes-wide.webp" "terrazzo.webp" "terrazzo-wide.webp" "porcelain.webp" "porcelain-wide.webp"
+        "tea.webp" "tea-wide.webp" "cats.webp" "cats-wide.webp"
     );
     ([(header::CONTENT_TYPE, "image/webp"), (header::CACHE_CONTROL, "public, max-age=604800")], picture).into_response()
 }
@@ -615,6 +694,7 @@ async fn set_notebook_photo(Open(vault): Open, Path((id, photo)): Path<(i64, Str
                 let cover = quad.map(|q| imaging::straighten(&image, &q, 1600.0)).unwrap_or(image);
                 vault.set_cover(id, &imaging::thumbnail(&cover, 1600))?;
             }
+            "banner" => vault.set_banner(id, &imaging::thumbnail(&image, 1600))?,
             "inside" => {
                 let found = imaging::find_page(&image);
                 let quad = found.unwrap_or(Quad::FULL);
@@ -639,6 +719,48 @@ async fn image_answer(vault: Arc<Vault>, find: impl FnOnce(&Vault) -> Result<Str
 
 async fn notebook_photo(Open(vault): Open, Path((id, photo)): Path<(i64, String)>) -> Result<Response> {
     image_answer(vault, move |v| v.notebook_photo(id, &photo)).await
+}
+
+// ---- painting covers ----
+
+async fn paint_state(_: Open, State(app): State<Arc<App>>) -> Json<Value> {
+    let easel = app.easel.lock().unwrap();
+    let (state, error) = match easel.state {
+        Paint::Failed(problem) => (json!("failed"), Some(problem)),
+        state => (json!(state), None),
+    };
+    Json(json!({ "id": easel.id, "state": state, "error": error }))
+}
+
+#[derive(Deserialize)]
+struct Wish {
+    text: String,
+}
+
+async fn start_paint(Open(vault): Open, State(app): State<Arc<App>>, Json(wish): Json<Wish>) -> Result<Json<Value>> {
+    blocking(move || {
+        let text: String = wish.text.trim().trim_end_matches(['.', '。']).chars().take(600).collect();
+        if text.is_empty() {
+            return Err(Error::Bad("bad_request"));
+        }
+        // Tell at once if it can't work.
+        comfy(&vault)?.setup().map_err(Error::Bad)?;
+        let mut easel = app.easel.lock().unwrap();
+        if matches!(easel.state, Paint::Waiting | Paint::Painting) {
+            return Err(Error::Bad("paint_busy"));
+        }
+        let id = i64::from(u32::from_le_bytes(random()));
+        *easel = Easel { id, state: Paint::Waiting, text, painting: None };
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+async fn painted(_: Open, State(app): State<Arc<App>>, Path((id, which)): Path<(i64, String)>) -> Result<Response> {
+    let easel = app.easel.lock().unwrap();
+    let painting = easel.painting.as_ref().filter(|_| easel.id == id).ok_or(Error::NotFound)?;
+    let picture = if which == "banner" { &painting.banner } else { &painting.cover };
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], picture.clone()).into_response())
 }
 
 // ---- capture ----
@@ -755,7 +877,7 @@ async fn discard(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> 
 
 async fn delete_page(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
     blocking(move || {
-        vault.delete_page(id)?;
+        vault.trash_page(id)?;
         Ok(Json(json!({})))
     })
     .await
@@ -763,7 +885,45 @@ async fn delete_page(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Valu
 
 async fn delete_photo(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
     blocking(move || {
-        vault.delete_photo(id)?;
+        vault.trash_photo(id)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn restore_page(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.restore_page(id)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn restore_photo(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.restore_photo(id)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn trash(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || {
+        let mut list = vault.trash_json()?;
+        list["days"] = vault.trash_days()?.into();
+        Ok(Json(list))
+    })
+    .await
+}
+
+/// Delete everything in the trash for good.
+async fn empty_trash(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(json!({ "deleted": vault.empty_trash(0)? })))).await
+}
+
+async fn set_trash_days(Open(vault): Open, Json(days): Json<u32>) -> Result<Json<Value>> {
+    blocking(move || {
+        vault.set_setting("trash_days", &days.min(3650).to_string())?;
         Ok(Json(json!({})))
     })
     .await
@@ -1011,11 +1171,21 @@ async fn restore(State(app): Shared, body: Body) -> Result<Json<Value>> {
 
 async fn settings(Open(vault): Open) -> Result<Json<Value>> {
     blocking(move || {
-        let models = worker::ollama(&vault)?.vision_models();
+        let (ollama, comfy) = (worker::ollama(&vault)?, comfy(&vault)?);
+        // Together, since each may take seconds to not answer.
+        let (models, painter) = std::thread::scope(|s| {
+            let painter = s.spawn(|| comfy.setup());
+            (ollama.vision_models(), painter.join().unwrap_or(Err("comfy_failed")))
+        });
         Ok(Json(json!({
             "ollama_url": vault.setting("ollama_url", worker::DEFAULT_URL)?,
             "code_model": vault.setting("code_model", worker::DEFAULT_MODEL)?,
             "text_model": vault.setting("text_model", worker::DEFAULT_MODEL)?,
+            "comfy_url": vault.setting("comfy_url", paint::DEFAULT_URL)?,
+            "painter": painter.as_ref().ok().map(|m| &*m.name),
+            "painter_problem": painter.err(),
+            "trash": vault.trash_count()?,
+            "trash_days": vault.trash_days()?,
             "reachable": models.is_ok(),
             "models": models.unwrap_or_default(),
         })))
@@ -1028,13 +1198,18 @@ struct NewSettings {
     ollama_url: String,
     code_model: String,
     text_model: String,
+    comfy_url: Option<String>,
 }
 
 async fn save_settings(Open(vault): Open, Json(new): Json<NewSettings>) -> Result<Json<Value>> {
     blocking(move || {
         let url = new.ollama_url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let comfy = new.comfy_url.as_deref().map(str::trim);
+        if [Some(url), comfy].into_iter().flatten().any(|u| !(u.starts_with("http://") || u.starts_with("https://"))) {
             return Err(Error::Bad("bad_address"));
+        }
+        if let Some(comfy) = comfy {
+            vault.set_setting("comfy_url", comfy)?;
         }
         vault.set_setting("ollama_url", url)?;
         vault.set_setting("code_model", new.code_model.trim())?;

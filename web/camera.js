@@ -38,6 +38,69 @@ export async function take(video) {
   return new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.93));
 }
 
+/**
+ * What is written on the page in view, as a picture with ink and no paper: the
+ * page is pulled straight, and only what is darker than the paper around it stays.
+ */
+export function ink(video, outline) {
+  const [vw, vh] = [video.videoWidth, video.videoHeight];
+  const [a, b, c, d] = outline.map(([x, y]) => [x * vw, y * vh]);
+  const far = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const shape = (far(a, b) + far(d, c)) / (far(a, d) + far(b, c));
+  const h = Math.round(Math.min(640, 640 / shape)), w = Math.round(h * shape);
+  const frame = document.createElement("canvas");
+  const scale = Math.min(1, 1400 / Math.max(vw, vh));
+  frame.width = Math.round(vw * scale);
+  frame.height = Math.round(vh * scale);
+  const from = frame.getContext("2d", { willReadFrequently: true });
+  from.drawImage(video, 0, 0, frame.width, frame.height);
+  const source = from.getImageData(0, 0, frame.width, frame.height).data;
+
+  const sheet = document.createElement("canvas");
+  sheet.width = w;
+  sheet.height = h;
+  const to = sheet.getContext("2d");
+  const image = to.createImageData(w, h);
+  const out = image.data;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w, v = (y + 0.5) / h;
+      const at = [0, 1].map((i) => ((a[i] * (1 - u) + b[i] * u) * (1 - v) + (d[i] * (1 - u) + c[i] * u) * v) * scale);
+      const i = (Math.min(frame.height - 1, at[1] | 0) * frame.width + Math.min(frame.width - 1, at[0] | 0)) * 4, o = (y * w + x) * 4;
+      out[o] = source[i];
+      out[o + 1] = source[i + 1];
+      out[o + 2] = source[i + 2];
+    }
+  }
+  // The paper: the brightness that most of each small field reaches.
+  const FIELD = 20, across = Math.ceil(w / FIELD) + 1, down = Math.ceil(h / FIELD) + 1;
+  const paper = new Float32Array(across * down);
+  for (let j = 0; j < down; j++) {
+    for (let i = 0; i < across; i++) {
+      const values = [];
+      for (let y = Math.max(0, (j - 1) * FIELD); y < Math.min(h, (j + 1) * FIELD); y += 2) {
+        for (let x = Math.max(0, (i - 1) * FIELD); x < Math.min(w, (i + 1) * FIELD); x += 2) values.push(out[(y * w + x) * 4 + 1]);
+      }
+      values.sort((p, q) => p - q);
+      paper[j * across + i] = Math.max(30, values[Math.floor(values.length * 0.8)] ?? 255);
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (x / FIELD) | 0, j = (y / FIELD) | 0, p = x / FIELD - i, q = y / FIELD - j, k = j * across + i;
+      const light = (paper[k] * (1 - p) + paper[k + 1] * p) * (1 - q) + (paper[k + across] * (1 - p) + paper[k + across + 1] * p) * q;
+      const o = (y * w + x) * 4;
+      const dark = Math.min(out[o], out[o + 1], out[o + 2]) / light;
+      // The edge of the page may show the table.
+      const rim = Math.min(x, y, w - 1 - x, h - 1 - y) < 6;
+      out[o + 3] = rim ? 0 : Math.max(0, Math.min(1, (0.8 - dark) * 3)) * 255;
+      for (let c = 0; c < 3; c++) out[o + c] *= 0.7;
+    }
+  }
+  to.putImageData(image, 0, 0);
+  return sheet;
+}
+
 const small = document.createElement("canvas");
 const pen = small.getContext("2d", { willReadFrequently: true });
 

@@ -131,7 +131,7 @@ Each stage saves its result, so a failed stage can be retried alone and old page
 - Live camera with page outline, blur warning and glare warning
 - Single page, spread, and batch mode
 - Upload of existing photos (JPEG, PNG, HEIC) and PDF
-- Pages wait on the phone if the connection drops
+- Photos are not stored on the phone. Without a connection, the login page says that the server is off
 - **HTTPS is required.** Browsers block the live camera on plain `http://` network addresses. Use a Tailscale certificate or a local one. Photo upload is the fallback.
 
 ### 6.2 Page cleanup

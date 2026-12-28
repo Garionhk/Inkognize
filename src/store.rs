@@ -209,6 +209,29 @@ ALTER TABLE notebooks ADD COLUMN style TEXT;
 UPDATE notebooks SET style = '{\"art\":\"own\"}' WHERE cover IS NOT NULL;
 ";
 
+/// Version 9: a wide picture that belongs to the cover.
+const SCHEMA_9: &str = "ALTER TABLE notebooks ADD COLUMN banner TEXT REFERENCES files(id);";
+
+/// Version 10: the trash. `trashed` is when, `was` the place in a notebook.
+const SCHEMA_10: &str = "
+ALTER TABLE page_versions ADD COLUMN trashed INTEGER;
+ALTER TABLE page_versions ADD COLUMN was TEXT;
+ALTER TABLE captures ADD COLUMN trashed INTEGER;
+";
+
+/// Days in the trash, unless the user chose others.
+const TRASH_DAYS: u32 = 30;
+
+/// Where a page in the trash was.
+#[derive(serde::Deserialize)]
+struct Place {
+    page: i64,
+    notebook: NotebookId,
+    number: u32,
+    suffix: String,
+    check: u8,
+}
+
 /// Pages in the order of their numbers: 12, 12a, 12b, 13.
 const BY_NUMBER: &str = "p.number, length(p.suffix), p.suffix";
 
@@ -275,7 +298,11 @@ pub struct Style {
 }
 
 impl Style {
-    pub const ART: [&str; 7] = ["garden", "work", "ideas", "taipei", "recipes", "night", "own"];
+    pub const ART: [&str; 27] = [
+        "garden", "work", "ideas", "taipei", "recipes", "night", "fuji", "cranes", "blossom", "bamboo", "koi",
+        "harbor", "desert", "pines", "maple", "snow", "mushrooms", "meadow", "reef", "whale", "planets",
+        "shapes", "terrazzo", "porcelain", "tea", "cats", "own",
+    ];
 
     pub fn valid(&self) -> bool {
         let color = |c: &Option<String>| {
@@ -356,7 +383,7 @@ impl Vault {
              PRAGMA foreign_keys = OFF;",
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let steps = [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8];
+        let steps = [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8, SCHEMA_9, SCHEMA_10];
         let done = usize::try_from(version).ok().filter(|v| *v <= steps.len()).ok_or(Error::Bad("newer_data"))?;
         let tx = db.transaction()?;
         for step in &steps[done..] {
@@ -548,7 +575,20 @@ impl Vault {
     }
 
     pub fn set_cover(&self, id: NotebookId, jpeg: &[u8]) -> Result<()> {
-        self.set_photo(id, "cover", jpeg, None)
+        self.set_photo(id, "cover", jpeg, None)?;
+        // It belonged to the cover before.
+        let old: Option<String> = self.atomic(|tx| {
+            let old = tx.query_row("SELECT banner FROM notebooks WHERE id = ?1", [id], |r| r.get(0))?;
+            tx.execute("UPDATE notebooks SET banner = NULL WHERE id = ?1", [id])?;
+            Ok(old)
+        })?;
+        self.drop_files(old.as_slice());
+        Ok(())
+    }
+
+    /// The wide picture for the banners, after its cover.
+    pub fn set_banner(&self, id: NotebookId, jpeg: &[u8]) -> Result<()> {
+        self.set_photo(id, "banner", jpeg, None)
     }
 
     pub fn set_inside(&self, id: NotebookId, jpeg: &[u8], look: PaperLook) -> Result<()> {
@@ -571,7 +611,7 @@ impl Vault {
     }
 
     pub fn notebook_photo(&self, id: NotebookId, column: &str) -> Result<String> {
-        let column = if column == "inside" { "inside" } else { "cover" };
+        let column = ["inside", "banner"].into_iter().find(|c| *c == column).unwrap_or("cover");
         let file: Option<String> =
             self.db().query_row(&format!("SELECT {column} FROM notebooks WHERE id = ?1"), [id], |r| r.get(0))?;
         file.ok_or(Error::NotFound)
@@ -592,7 +632,7 @@ impl Vault {
     pub fn notebooks_json(&self) -> Result<Value> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, code, title, archived, cover, look IS NOT NULL, style,
+            "SELECT id, code, title, archived, cover, look IS NOT NULL, style, banner,
                     (SELECT count(*) FROM pages WHERE notebook = n.id),
                     (SELECT max(v.created) FROM pages p JOIN page_versions v ON v.page = p.id WHERE p.notebook = n.id)
              FROM notebooks n ORDER BY archived, code",
@@ -603,7 +643,7 @@ impl Vault {
                 "style": style,
                 "id": r.get::<_, i64>(0)?, "code": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?,
                 "archived": r.get::<_, bool>(3)?, "cover": r.get::<_, Option<String>>(4)?, "paper": r.get::<_, bool>(5)?,
-                "pages": r.get::<_, i64>(7)?, "last": r.get::<_, Option<i64>>(8)?,
+                "banner": r.get::<_, Option<String>>(7)?, "pages": r.get::<_, i64>(8)?, "last": r.get::<_, Option<i64>>(9)?,
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into())
@@ -749,7 +789,8 @@ impl Vault {
 
     pub fn retry_jobs(&self) -> Result<()> {
         self.db().execute_batch(
-            "UPDATE jobs SET state = 'queued', run_after = 0, attempts = 0 WHERE state IN ('queued','failed');
+            "UPDATE jobs SET state = 'queued', run_after = 0, attempts = 0
+             WHERE state IN ('queued','failed') AND capture NOT IN (SELECT id FROM captures WHERE trashed IS NOT NULL);
              UPDATE texts SET state = 'queued', run_after = 0, attempts = 0 WHERE state IN ('queued','failed');
              UPDATE texts SET digest_tries = 0, digest_after = 0;",
         )?;
@@ -924,8 +965,8 @@ impl Vault {
 
     /// Pages that fit, best first. Older versions of a page are left out.
     pub fn search_json(&self, query: &Query, filter: &Filter) -> Result<Value> {
-        // An open notebook shows all of its pages.
-        let most = if filter.notebook.is_some() { 5000 } else { 100 };
+        // A notebook shows all of its pages, and so do the days.
+        let most = if filter.notebook.is_some() || query.is_empty() { 5000 } else { 100 };
         let db = self.db();
         // The best pages come first when there are words, then the newest.
         let (by_number, direction) = if query.is_empty() {
@@ -1027,7 +1068,7 @@ impl Vault {
         let (problem, next_try) = problem.unzip();
         Ok(db.query_row(
             "SELECT (SELECT count(*) FROM jobs WHERE state IN ('queued','running')),
-                    (SELECT count(*) FROM jobs WHERE state = 'failed'),
+                    (SELECT count(*) FROM jobs j JOIN captures c ON c.id = j.capture WHERE j.state = 'failed' AND c.trashed IS NULL),
                     (SELECT count(*) FROM page_versions WHERE state IN ('review','unsorted') OR state = 'filed' AND check_me),
                     count(*), coalesce(sum(t.model IS NOT NULL), 0)
              FROM texts t JOIN page_versions v ON v.id = t.version
@@ -1045,16 +1086,20 @@ impl Vault {
     }
 
     pub fn recent_json(&self) -> Result<Value> {
-        let captures: Vec<(i64, String, Option<String>)> = {
+        let captures: Vec<(i64, String, Option<String>, String)> = {
             let db = self.db();
             let mut stmt = db.prepare(
-                "SELECT c.id, j.state, j.error FROM captures c JOIN jobs j ON j.capture = c.id ORDER BY c.id DESC LIMIT 12",
+                "SELECT c.id, j.state, j.error, c.client_id FROM captures c JOIN jobs j ON j.capture = c.id
+                 WHERE c.trashed IS NULL
+                   AND (NOT EXISTS (SELECT 1 FROM page_versions WHERE capture = c.id)
+                        OR EXISTS (SELECT 1 FROM page_versions WHERE capture = c.id AND trashed IS NULL))
+                 ORDER BY c.id DESC LIMIT 12",
             )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?
         };
-        let items = captures.into_iter().map(|(id, state, error)| {
-            let pages = self.versions_json("v.capture = ?1 ORDER BY v.id", [id])?;
-            Ok(json!({ "id": id, "job": state, "error": error, "pages": pages }))
+        let items = captures.into_iter().map(|(id, state, error, client)| {
+            let pages = self.versions_json("v.capture = ?1 AND v.trashed IS NULL ORDER BY v.id", [id])?;
+            Ok(json!({ "id": id, "client": client, "job": state, "error": error, "pages": pages }))
         });
         Ok(items.collect::<Result<Vec<_>>>()?.into())
     }
@@ -1092,7 +1137,7 @@ impl Vault {
     pub fn set_pages(&self, capture: i64, keep: Option<i64>, found: bool, whole: Whole, pages: &[(&str, Cut)]) -> Result<()> {
         let mut known: Vec<(i64, String, bool)> = {
             let db = self.db();
-            let mut stmt = db.prepare("SELECT id, side, state = 'discarded' FROM page_versions WHERE capture = ?1 ORDER BY id")?;
+            let mut stmt = db.prepare("SELECT id, side, state = 'discarded' FROM page_versions WHERE capture = ?1 AND trashed IS NULL ORDER BY id")?;
             stmt.query_map([capture], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
         };
         let mut take = |fits: &dyn Fn(&(i64, String, bool)) -> bool| known.iter().position(fits).map(|i| known.remove(i).0);
@@ -1361,7 +1406,7 @@ impl Vault {
         let db = self.db();
         let mut stmt = db.prepare(&format!(
             "SELECT v.id, v.state, v.side, v.check_me, v.question, v.thumb IS NOT NULL, v.created, n.id, n.code, n.title,
-                    p.number, d.reasons, d.by_user, p.current = v.id, v.quad, v.code_read, v.whole, p.suffix
+                    p.number, d.reasons, d.by_user, p.current = v.id, v.quad, v.code_read, v.whole, p.suffix, v.trashed, v.was
              FROM page_versions v
              LEFT JOIN pages p ON p.id = v.page
              LEFT JOIN notebooks n ON n.id = p.notebook
@@ -1382,15 +1427,17 @@ impl Vault {
                 "by_user": r.get::<_, Option<bool>>(12)?, "current": r.get::<_, Option<bool>>(13)?,
                 "quad": parsed(r, 14)?, "read": parsed(r, 15)?,
                 "whole": r.get::<_, Option<String>>(16)?,
+                "trashed": r.get::<_, Option<i64>>(18)?, "was": parsed(r, 19)?,
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Pages that need the user, the oldest photo first.
     pub fn review_json(&self) -> Result<Value> {
         let list = self.versions_json(
             "v.state IN ('review','unsorted') OR v.state = 'filed' AND v.check_me
-             ORDER BY v.state = 'unsorted', v.state = 'filed', v.id LIMIT 200",
+             ORDER BY v.created, v.id LIMIT 5000",
             [],
         )?;
         Ok(list.into())
@@ -1460,7 +1507,7 @@ impl Vault {
                 }
             };
             tx.execute(
-                "UPDATE page_versions SET state = 'filed', page = ?2, check_me = ?3, question = NULL WHERE id = ?1",
+                "UPDATE page_versions SET state = 'filed', page = ?2, check_me = ?3, question = NULL, trashed = NULL, was = NULL WHERE id = ?1",
                 params![id, page, check],
             )?;
             tx.execute("UPDATE pages SET current = ?2 WHERE id = ?1", [page, id])?;
@@ -1500,38 +1547,164 @@ impl Vault {
         self.set_aside(id, "discarded", true, reasons)
     }
 
-    /// Delete a page that is in no notebook, for good. Its photo goes too,
-    /// unless another page comes from it.
-    pub fn delete_page(&self, id: i64) -> Result<()> {
-        let files = self.atomic(|tx| {
-            let (capture, page): (i64, Option<i64>) =
-                tx.query_row("SELECT capture, page FROM page_versions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            // It may have been filed since the user looked.
-            if page.is_some() {
-                return Err(Error::Bad("in_notebook"));
+    // ---- trash ----
+
+    /// Move a page to the trash. Its place in a notebook is remembered.
+    pub fn trash_page(&self, id: i64) -> Result<()> {
+        self.atomic(|tx| {
+            let (trashed, was): (bool, Option<String>) = tx.query_row(
+                "SELECT v.trashed IS NOT NULL,
+                        iif(p.id IS NULL, NULL, json_object('page', p.id, 'notebook', p.notebook, 'number', p.number, 'suffix', p.suffix, 'check', v.check_me))
+                 FROM page_versions v LEFT JOIN pages p ON p.id = v.page WHERE v.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if trashed {
+                return Ok(());
             }
-            let mut files = image_files(tx, id)?;
-            tx.execute("DELETE FROM decisions WHERE version = ?1", [id])?;
-            tx.execute("DELETE FROM texts WHERE version = ?1", [id])?;
-            tx.execute("DELETE FROM page_versions WHERE id = ?1", [id])?;
-            files.extend(remove_capture(tx, capture)?);
-            Ok(files)
-        })?;
-        self.drop_files(&files);
-        Ok(())
+            detach(tx, id)?;
+            tx.execute(
+                "UPDATE page_versions SET state = 'discarded', question = NULL, check_me = 0, trashed = unixepoch(), was = ?2 WHERE id = ?1",
+                params![id, was],
+            )?;
+            log(tx, id, true, "trash", None, None, &[])
+        })
     }
 
-    /// Delete a photo in which no page was found, such as an unreadable one.
-    pub fn delete_photo(&self, capture: i64) -> Result<()> {
-        let files = self.atomic(|tx| {
+    /// Move a photo to the trash in which no page was found, such as an unreadable one.
+    pub fn trash_photo(&self, capture: i64) -> Result<()> {
+        self.atomic(|tx| {
             tx.query_row("SELECT 1 FROM captures WHERE id = ?1", [capture], |_| Ok(()))?;
             if tx.query_row("SELECT EXISTS (SELECT 1 FROM page_versions WHERE capture = ?1)", [capture], |r| r.get(0))? {
                 return Err(Error::Bad("has_pages"));
             }
-            remove_capture(tx, capture)
+            tx.execute("UPDATE captures SET trashed = coalesce(trashed, unixepoch()) WHERE id = ?1", [capture])?;
+            tx.execute("UPDATE jobs SET state = 'failed' WHERE capture = ?1", [capture])?;
+            Ok(())
+        })
+    }
+
+    /// Take a page out of the trash, back to its old place if it had one.
+    pub fn restore_page(&self, id: i64) -> Result<()> {
+        self.atomic(|tx| {
+            let (trashed, was, ready): (bool, Option<String>, bool) = tx.query_row(
+                "SELECT trashed IS NOT NULL, was, color IS NOT NULL FROM page_versions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if !trashed {
+                return Ok(());
+            }
+            let mut place = None;
+            if let Some(was) = from_json::<Place>(was)? {
+                // The page itself is still there if it has other photos.
+                let there = tx
+                    .query_row("SELECT id FROM pages WHERE id = ?1 AND notebook = ?2", [was.page, was.notebook], |r| r.get(0))
+                    .optional()?;
+                let page = match there {
+                    Some(page) => page,
+                    None => {
+                        let taken: bool = tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM pages WHERE notebook = ?1 AND number = ?2 AND suffix = ?3)",
+                            params![was.notebook, was.number, was.suffix],
+                            |r| r.get(0),
+                        )?;
+                        let suffix = if taken { free_suffix(tx, was.notebook, was.number)? } else { was.suffix.clone() };
+                        tx.execute("INSERT INTO pages (notebook, number, suffix) VALUES (?1, ?2, ?3)", params![was.notebook, was.number, suffix])?;
+                        tx.last_insert_rowid()
+                    }
+                };
+                place = Some((page, was));
+            }
+            let state = if place.is_some() { "filed" } else if ready { "unsorted" } else { "pending" };
+            tx.execute(
+                "UPDATE page_versions SET state = ?2, page = ?3, check_me = ?4, trashed = NULL, was = NULL WHERE id = ?1",
+                params![id, state, place.as_ref().map(|p| p.0), place.as_ref().is_some_and(|p| p.1.check != 0)],
+            )?;
+            if let Some((page, _)) = &place {
+                tx.execute("UPDATE pages SET current = (SELECT max(id) FROM page_versions WHERE page = ?1) WHERE id = ?1", [page])?;
+            }
+            if !ready {
+                tx.execute(
+                    "UPDATE jobs SET state = 'queued', cleaned = 0, run_after = 0, attempts = 0
+                     WHERE capture = (SELECT capture FROM page_versions WHERE id = ?1)",
+                    [id],
+                )?;
+            }
+            let was = place.map(|p| p.1);
+            log(tx, id, true, "restore", was.as_ref().map(|w| w.notebook), was.as_ref().map(|w| w.number), &[crate::decide::reason("you")])?;
+            self.learned.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    /// Take a photo without pages out of the trash. The app tries to read it again.
+    pub fn restore_photo(&self, capture: i64) -> Result<()> {
+        self.atomic(|tx| {
+            if tx.execute("UPDATE captures SET trashed = NULL WHERE id = ?1 AND trashed IS NOT NULL", [capture])? > 0 {
+                tx.execute("UPDATE jobs SET state = 'queued', cleaned = 0, run_after = 0, attempts = 0 WHERE capture = ?1", [capture])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What is in the trash, the last deleted first.
+    pub fn trash_json(&self) -> Result<Value> {
+        let pages = self.versions_json("v.trashed IS NOT NULL ORDER BY v.trashed DESC, v.id DESC", [])?;
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, created, trashed FROM captures WHERE trashed IS NOT NULL ORDER BY trashed DESC")?;
+        let photos = stmt
+            .query_map([], |r| Ok(json!({ "id": r.get::<_, i64>(0)?, "created": r.get::<_, i64>(1)?, "trashed": r.get::<_, i64>(2)? })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({ "pages": pages, "photos": photos }))
+    }
+
+    pub fn trash_count(&self) -> Result<i64> {
+        Ok(self.db().query_row(
+            "SELECT (SELECT count(*) FROM page_versions WHERE trashed IS NOT NULL) + (SELECT count(*) FROM captures WHERE trashed IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Days until something in the trash is deleted. 0 means never.
+    pub fn trash_days(&self) -> Result<u32> {
+        Ok(self.setting("trash_days", "")?.parse().unwrap_or(TRASH_DAYS))
+    }
+
+    /// Delete for good what was put in the trash at least `age` seconds ago. A photo stays while another page needs
+    /// it. Returns how many were deleted.
+    pub fn empty_trash(&self, age: i64) -> Result<usize> {
+        let (files, count) = self.atomic(|tx| {
+            let list = |sql: &str| -> Result<Vec<(i64, i64)>> {
+                let mut stmt = tx.prepare(sql)?;
+                Ok(stmt.query_map([age], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+            };
+            let pages = list("SELECT id, capture FROM page_versions WHERE trashed <= unixepoch() - ?1")?;
+            let photos = list("SELECT id, id FROM captures WHERE trashed <= unixepoch() - ?1")?;
+            let mut files = Vec::new();
+            for (id, _) in &pages {
+                files.extend(image_files(tx, *id)?);
+                tx.execute("DELETE FROM decisions WHERE version = ?1", [id])?;
+                tx.execute("DELETE FROM texts WHERE version = ?1", [id])?;
+                tx.execute("DELETE FROM page_versions WHERE id = ?1", [id])?;
+            }
+            let captures: std::collections::BTreeSet<i64> = pages.iter().chain(&photos).map(|p| p.1).collect();
+            for capture in captures {
+                files.extend(remove_capture(tx, capture)?);
+            }
+            Ok((files, pages.len() + photos.len()))
         })?;
-        self.drop_files(files.as_slice());
-        Ok(())
+        self.drop_files(&files);
+        Ok(count)
+    }
+
+    /// Delete what has been in the trash for longer than the user wants.
+    pub fn clean_trash(&self) -> Result<usize> {
+        match self.trash_days()? {
+            0 => Ok(0),
+            days => self.empty_trash(i64::from(days) * 86400),
+        }
     }
 
     fn set_aside(&self, id: i64, state: &str, by_user: bool, reasons: &[Reason]) -> Result<()> {
@@ -1541,7 +1714,7 @@ impl Vault {
                 return Ok(());
             }
             detach(tx, id)?;
-            tx.execute("UPDATE page_versions SET state = ?2, question = NULL, check_me = 0 WHERE id = ?1", params![id, state])?;
+            tx.execute("UPDATE page_versions SET state = ?2, question = NULL, check_me = 0, trashed = NULL, was = NULL WHERE id = ?1", params![id, state])?;
             log(tx, id, by_user, state, None, None, reasons)
         })
     }
@@ -1607,7 +1780,7 @@ fn recut(tx: &Transaction, id: i64, side: &str, cut: &Cut, whole: Whole) -> Resu
         "UPDATE page_versions SET side = ?2, quad = ?3, bend = ?4, found = 1, whole = ?5, areas = NULL, color = NULL, contrast = NULL,
                 thumb = NULL, code_read = iif(state = 'filed', code_read, NULL),
                 question = iif(state = 'filed', question, NULL),
-                state = iif(state = 'filed', state, 'pending') WHERE id = ?1",
+                state = iif(state = 'filed', state, 'pending'), trashed = NULL, was = NULL WHERE id = ?1",
         params![id, side, serde_json::to_string(&cut.quad)?, bend_json(cut)?, whole.key()],
     )?;
     tx.execute(

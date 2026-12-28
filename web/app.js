@@ -48,7 +48,7 @@ async function api(method, path, body, { refresh = false } = {}) {
   if (body && !raw) headers["content-type"] = "application/json";
   let answer;
   try {
-    answer = await fetch(`/api/${path}`, { method, headers, body: raw ? body : body && JSON.stringify(body) });
+    answer = await fetch(`/api/${path}`, { method, headers, body: raw ? body : body && JSON.stringify(body), signal: refresh ? AbortSignal.timeout(10000) : null });
   } catch {
     throw new ApiError("offline");
   }
@@ -96,8 +96,10 @@ const ICONS = {
   search: ["M4.5 11a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0-13 0", "m16 16 4.5 4.5"],
   camera: ["M3.5 7.5h4l1.6-2.5h5.8l1.6 2.5h4v11.5h-17z", "M8.4 13a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0"],
   settings: ["M4 7h9M18 7h2M4 17h2M11 17h9", "M13.1 7a2.4 2.4 0 1 0 4.8 0a2.4 2.4 0 1 0-4.8 0", "M6.1 17a2.4 2.4 0 1 0 4.8 0a2.4 2.4 0 1 0-4.8 0"],
+  close: ["M6 6l12 12M18 6L6 18"], more: ["M6 12h.01M12 12h.01M18 12h.01"],
   back: ["m15 5-7 7 7 7"], next: ["m9 5 7 7-7 7"], plus: ["M12 5v14M5 12h14"], minus: ["M5 12h14"],
   list: ["M9 6h11M9 12h11M9 18h11", "M4 6h.01M4 12h.01M4 18h.01"], thumbs: ["M4 4h6.5v7H4zM13.5 4H20v7h-6.5zM4 14h6.5v6H4zM13.5 14H20v6h-6.5z"],
+  book: ["M6 3.5h11a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6z", "M9.5 3.5v17"], tray: ["M4 13.5 6.5 5h11l2.5 8.5V19H4z", "M4 13.5h4.5a3.5 3.5 0 0 0 7 0H20"], tune: ["M4 8h9M19 8h1M4 16h1M11 16h9", "M13.4 8a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0", "M5.4 16a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0"],
   calendar: ["M4 6h16v14H4zM4 10.5h16M8.5 3.5v4M15.5 3.5v4"], up: ["M12 19V5M6 11l6-6 6 6"], down: ["M12 5v14M6 13l6 6 6-6"],
 };
 const SVG = "http://www.w3.org/2000/svg";
@@ -126,6 +128,31 @@ function dialog(title, ...body) {
     h("button", { class: "quiet", type: "button", onclick: () => box.close() }, t("close"))), ...body);
   document.body.append(box);
   box.showModal();
+  return box;
+}
+
+/** On a phone, what a page or notebook can do is behind one button. Its real buttons move into the panel and back. */
+function moreButton() {
+  return h("button", { type: "button", class: "round phone", "aria-label": t("menu"), title: t("menu"), onclick: (e) => {
+    const lists = [...e.currentTarget.closest(".book").querySelectorAll(".for-menu")];
+    borrow(t("menu"), lists).addEventListener("click", (e) => { if (e.target.closest(".for-menu button")) e.currentTarget.close(); });
+  } }, icon("more"));
+}
+
+/** A panel that borrows elements of the page while it is open. */
+function borrow(title, elements, wrap = (el) => el) {
+  const places = elements.map((el) => {
+    const place = document.createComment("");
+    el.replaceWith(place);
+    return place;
+  });
+  const box = dialog(title, ...elements.map(wrap));
+  box.classList.add("menu");
+  box.addEventListener("close", () => places.forEach((place, i) => place.replaceWith(elements[i])));
+  box.addEventListener("click", (e) => {
+    const { top } = box.getBoundingClientRect();
+    if (e.target === box && e.clientY < top) box.close();
+  });
   return box;
 }
 
@@ -211,13 +238,13 @@ document.addEventListener("pointerdown", () => peek.hide(), true);
 document.addEventListener("scroll", () => peek.hide(), { capture: true, passive: true });
 
 /** A page as a small picture. */
-const tile = (p, words) => peek.on(h("a", { class: "tile", href: `#/page/${p.id}`, "data-id": String(p.id), draggable: "false" },
+const tile = (p, words, day) => peek.on(h("a", { class: "tile", href: `#/page/${p.id}`, "data-id": String(p.id), draggable: "false" },
   p.ready ? h("img", { src: imageUrl(p.id, "thumb"), alt: "", loading: "lazy", draggable: "false" }) : h("i", { class: "blank" }),
-  h("span", { class: p.check ? "bad" : "" }, words, p.versions > 1 && ` ×${p.versions}`)), p);
+  h("span", { class: p.check ? "bad" : "" }, words, p.versions > 1 && ` ×${p.versions}`, day && h("small", {}, day))), p);
 
 // ---------- state and navigation ----------
 
-const state = { reading: 0, reading_seconds: 0, again: 0, ready: true, normal: true, recovery: "none", open: false, online: true, review: 0, notebooks: [], next: null };
+const state = { reading: 0, reading_seconds: 0, again: 0, ready: true, normal: true, recovery: "none", open: false, online: true, misses: 0, lost: 0, review: 0, notebooks: [], next: null };
 let batch = null; // Notebook being captured, or null.
 let spread = localStorage.getItem("spread") === "1";
 let refresh = null; // Updates the current screen, if it can.
@@ -228,9 +255,11 @@ let screenWords = null; // Takes the words from the search box at the top, on th
 async function loadState(options) {
   try {
     const fresh = await api("GET", "state", null, options);
-    Object.assign(state, { problem: null, next_try: null, waiting: 0, failed: 0, reading: 0, reading_seconds: 0, again: 0 }, fresh, { online: true });
+    Object.assign(state, { problem: null, next_try: null, waiting: 0, failed: 0, reading: 0, reading_seconds: 0, again: 0 }, fresh, { online: true, misses: 0 });
   } catch {
-    state.online = false;
+    // One lost answer is no reason to take the user away from a page.
+    state.misses++;
+    if (!options?.refresh || state.misses > 1) state.online = false;
   }
 }
 
@@ -244,9 +273,9 @@ async function loadNotebooks(options) {
 const active = () => state.notebooks.filter((n) => !n.archived);
 const notebook = (id) => state.notebooks.find((n) => n.id === id);
 
-const screens = { notebooks: shelf, days, review, settings, capture, search: days };
+const screens = { notebooks: shelf, days, review, settings, capture, trash, search: days };
 /** Where a screen without its own place in the navigation belongs. */
-const PLACE = { "": "notebooks", notebook: "notebooks", page: "notebooks", search: "days" };
+const PLACE = { "": "notebooks", notebook: "notebooks", page: "notebooks", search: "days", trash: "settings" };
 const address = () => location.hash.slice(2).split("/");
 
 /** Built once, then only updated: the search box must keep its focus and its words. */
@@ -256,14 +285,14 @@ function drawNav() {
   // A page belongs to the list it was opened from.
   const list = name === "page" && trail?.ids.includes(Number(id)) ? trail.from.split("/")[1] : name;
   const here = PLACE[list] ?? list;
-  nav.hidden = !state.open && state.online;
+  nav.hidden = !state.open || !state.online;
   if (nav.dataset.language !== language()) {
     nav.dataset.language = language();
     const words = h("input", { type: "search", placeholder: t("search_box"), "aria-label": t("search_box"), autocomplete: "off", spellcheck: "false", enterkeyhint: "search",
       oninput: () => screenWords?.(words.value) });
     nav.replaceChildren(
       h("a", { class: "brand", href: "#/notebooks" }, "墨識 Inkognize"),
-      ...["notebooks", "days", "review"].map((place) => h("a", { href: `#/${place}`, "data-place": place }, t(place === "review" ? "sort" : place), place === "review" && h("b", { hidden: true }))),
+      ...["notebooks", "days", "review"].map((place) => h("a", { href: `#/${place}`, "data-place": place }, icon({ notebooks: "book", days: "calendar", review: "tray" }[place]), h("span", {}, t(place === "review" ? "sort" : place)), place === "review" && h("b", { hidden: true }))),
       h("form", { class: "find", role: "search", onsubmit: (e) => {
         e.preventDefault();
         if (screenWords) return;
@@ -289,6 +318,7 @@ function drawNav() {
 
 let turn = 0;
 async function show() {
+  if (state.online && state.open) state.lost = 0;
   const mine = ++turn;
   camera.stop();
   refresh = null;
@@ -299,11 +329,12 @@ async function show() {
   if (words && document.activeElement !== words) words.value = "";
   document.querySelectorAll("dialog").forEach((d) => d.close());
   drawNav();
-  document.body.classList.toggle("closed", !state.open && state.online);
+  document.body.classList.toggle("closed", !state.open || !state.online);
+  document.body.classList.toggle("camera", state.online && state.open && address()[0] === "capture");
   const [name, id] = address();
   let view;
   try {
-    if (!state.online) view = await capture();
+    if (!state.online) view = serverOff();
     else if (!state.ready) view = setup();
     else if (!state.open) view = unlock();
     else if (name === "notebook") view = await notebookPages(Number(id));
@@ -334,8 +365,12 @@ const newSecond = () => [
   field(t("second_again"), secret("second_again", "off", "16")),
 ];
 
+/** The picture of the login page, kept in memory for when the server is off. */
+let garden = "/art/garden-wide.webp";
+fetch(garden).then((r) => (r.ok ? r.blob() : null)).then((b) => { if (b) garden = URL.createObjectURL(b); }).catch(() => {});
+
 function gate(title, intro, ...rest) {
-  const strip = () => h("img", { class: "strip-art", src: "/art/garden-wide.webp", alt: "" });
+  const strip = () => h("img", { class: "strip-art", src: garden, alt: "" });
   return h("section", { class: "gate" }, strip(), h("div", { class: "label" }, h("p", { class: "brand" }, "墨識 Inkognize"), h("h1", {}, title), intro && h("p", {}, intro),
     !state.normal && h("p", { class: "notice" }, t("testing")), ...rest), strip());
 }
@@ -369,6 +404,21 @@ function unlock() {
   return view;
 }
 
+/** The login page when Inkognize is not running on the PC, or can't be reached. */
+function serverOff() {
+  // These can't be sent any more, and nothing is kept.
+  state.lost += outgoing.filter((p) => !p.stored).length;
+  outgoing = [];
+  const again = act(async () => {
+    state.misses = 2;
+    await tick();
+    if (!state.online) toast(t("server_still_off"));
+  });
+  return gate(t("unlock_title"), null, h("div", { class: "notice", role: "alert" }, h("p", { class: "bad" }, t("server_off")), h("p", {}, t("server_off_sub"))),
+    h("form", { onsubmit: again }, field(t("password"), h("input", { type: "password", disabled: true })), h("button", { class: "primary" }, t("try_again"))),
+    state.lost > 0 && h("p", { class: "bad" }, t(state.lost === 1 ? "lost_1" : "lost_n", { n: state.lost })));
+}
+
 function recover() {
   const submit = act(async (event) => {
     const form = new FormData(event.target);
@@ -387,47 +437,33 @@ function recover() {
 }
 
 async function enter() {
+  state.lost = 0;
   await loadState();
   await loadNotebooks();
   await show();
-  sendWaiting();
+  sendStored().catch(console.error);
 }
 
-// ---------- photos waiting on this device ----------
+// ---------- sending photos ----------
 
 const PHOTOS = "image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif";
 /** Trying again would not help with these. */
 const REFUSED = ["unsupported_photo", "bad_request", "pdf_locked", "pdf_long", "too_big"];
 
-const outbox = {
-  db: new Promise((done, fail) => {
-    const open = indexedDB.open("inkognize", 1);
-    open.onupgradeneeded = () => open.result.createObjectStore("photos", { keyPath: "id" });
-    open.onsuccess = () => done(open.result);
-    open.onerror = () => fail(open.error);
-  }),
-  async run(mode, work) {
-    const store = (await this.db).transaction("photos", mode, { durability: "strict" }).objectStore("photos");
-    const request = work(store);
-    return new Promise((done, fail) => {
-      store.transaction.oncomplete = () => done(request.result);
-      store.transaction.onabort = store.transaction.onerror = () => fail(store.transaction.error);
-    });
-  },
-  all() { return this.run("readonly", (s) => s.getAll()).then((list) => list.sort((a, b) => a.time - b.time)); },
-  put(photo) { return this.run("readwrite", (s) => s.put(photo)); },
-  remove(id) { return this.run("readwrite", (s) => s.delete(id)); },
-};
+/** Photos on their way to the server. Only in memory: nothing is stored on this device. */
+let outgoing = [];
 
 function randomId() {
   return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Keep the photo on this device first, then send. Capturing never waits. */
-async function keep(blob) {
-  await outbox.put({ id: randomId(), time: Date.now() + Math.random(), blob, spread, batch: batch?.id ?? null });
+/** Send a photo. The next one can be taken meanwhile. */
+function send(blob) {
+  const id = randomId();
+  outgoing.push({ id, time: Date.now(), blob, spread, batch: batch?.id ?? null });
   refresh?.();
   sendWaiting();
+  return id;
 }
 
 let sending = false;
@@ -435,57 +471,129 @@ async function sendWaiting() {
   if (sending || !state.open) return;
   sending = true;
   try {
-    for (;;) {
-      const photo = (await outbox.all()).find((p) => !p.error);
-      if (!photo) break;
+    for (let photo; (photo = outgoing.find((p) => !p.error)); refresh?.()) {
       const query = new URLSearchParams({ client_id: photo.id, spread: String(photo.spread), taken: String(Math.floor(photo.time / 1000)) });
       if (photo.batch) query.set("batch", photo.batch);
       try {
         const { pages } = await api("POST", `captures?${query}`, photo.blob);
         if (pages > 1) toast(t("pdf_pages", { n: pages }));
-        await outbox.remove(photo.id);
+        outgoing = outgoing.filter((p) => p !== photo);
+        await photo.stored?.();
       } catch (e) {
-        // Refused photos stay visible until the user removes them. Others wait.
-        if (!REFUSED.includes(e.key)) break;
-        await outbox.put({ ...photo, error: e.key });
+        photo.error = REFUSED.includes(e.key) ? e.key : "not_sent";
+        if (photo.error !== "not_sent") await photo.stored?.();
+        toast(t(`e_${photo.error}`));
       }
-      refresh?.();
     }
   } finally {
     sending = false;
   }
 }
 
+/** Earlier versions kept unsent photos on the device. Send those, then delete that storage. */
+async function sendStored() {
+  const db = await new Promise((done, fail) => {
+    const open = indexedDB.open("inkognize", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("photos", { keyPath: "id" });
+    open.onsuccess = () => done(open.result);
+    open.onerror = () => fail(open.error);
+  });
+  const run = (mode, work) => new Promise((done, fail) => {
+    const request = work(db.transaction("photos", mode).objectStore("photos"));
+    request.onsuccess = () => done(request.result);
+    request.onerror = () => fail(request.error);
+  });
+  let left = await run("readonly", (s) => s.getAll());
+  const finish = () => {
+    if (left.length) return;
+    db.close();
+    indexedDB.deleteDatabase("inkognize");
+  };
+  for (const { error, ...photo } of left) {
+    if (outgoing.some((p) => p.id === photo.id)) continue;
+    outgoing.push({ ...photo, stored: async () => {
+      await run("readwrite", (s) => s.delete(photo.id));
+      left = left.filter((p) => p.id !== photo.id);
+      finish();
+    } });
+  }
+  finish();
+  sendWaiting();
+}
+
 // ---------- capture ----------
 
+/** The camera lies on a page of the notebook, and a photo is copied onto its ruled paper. */
 async function capture() {
-  if (state.open && state.online) await loadNotebooks({ refresh: true }).catch(() => {});
+  await loadNotebooks({ refresh: true }).catch(() => {});
+  if (batch) batch = notebook(batch.id) ?? batch;
   const video = h("video", { playsinline: "", muted: true, autoplay: true });
-  const outline = h("canvas", { class: "outline" });
-  const hint = h("p", { class: "hint", role: "status" });
+  const outline = h("canvas", { class: "outline", "aria-hidden": "true" });
+  const hint = h("p", { class: "hint" });
   const stage = h("div", { class: "stage off" }, video, outline, hint);
+  const says = h("p", { class: "says", role: "status" });
   const shutter = h("button", { class: "shutter", "aria-label": t("snap"), disabled: true });
   const files = h("input", { type: "file", accept: `${PHOTOS},application/pdf,.pdf`, multiple: true, hidden: true });
   files.addEventListener("change", act(async () => {
-    for (const file of files.files) await keep(file);
+    for (const file of files.files) last = { id: send(file), pages: null };
     files.value = "";
+    drawLast();
   }));
 
-  const mode = h("div", { class: "segments", role: "group" }, [false, true].map((value) =>
-    h("button", { "aria-pressed": String(spread === value), onclick: (e) => {
-      spread = value;
-      localStorage.setItem("spread", value ? "1" : "0");
-      for (const b of e.currentTarget.parentNode.children) b.setAttribute("aria-pressed", String(b === e.currentTarget));
-    } }, t(value ? "spread" : "single"))));
+  const mode = segments(t("photo_of"), [[false, t("single")], [true, t("spread")]], spread, (value) => {
+    spread = value;
+    localStorage.setItem("spread", value ? "1" : "0");
+  });
 
-  const chip = h("button", { class: "chip" });
-  const drawChip = () => chip.replaceChildren(...(batch ? [tag(batch.code), batch.title] : [t("any_notebook")]));
-  chip.onclick = () => {
-    const box = dialog(t("batch_title"), h("p", {}, t("batch_help")),
-      h("button", { class: "row", onclick: () => { batch = null; drawChip(); box.close(); } }, t("any_notebook")),
-      covers(active(), (n) => { batch = n; drawChip(); box.close(); }));
+  const chooseBook = () => {
+    const pick = (n) => { batch = n; drawBook(); box.close(); };
+    const box = dialog(t("batch_title"), h("p", {}, t("batch_help")), h("button", { class: "row", onclick: () => pick(null) }, t("any_notebook")), covers(active(), pick));
   };
-  drawChip();
+  const top = h("header", { class: "banner" });
+  const low = h("img", { class: "banner-art", alt: "" });
+  const drawBook = () => {
+    const art = batch ? artOf(batch) : { ...ART[0], wide: `/art/${ART[0].name}-wide.webp` };
+    low.src = art.wide;
+    look(finder, colors(art));
+    top.replaceChildren();
+    add(top,
+      h("img", { class: "banner-art", src: art.wide, alt: "" }),
+      h("a", { class: "round", href: batch ? `#/notebook/${batch.id}` : "#/notebooks", "aria-label": t("close_camera") }, icon("close")),
+      h("h1", { class: "plate" }, batch ? batch.title || batch.code : t("any_notebook")),
+      h("button", { class: "round", "aria-label": t("choose_notebook"), title: t("choose_notebook"), onclick: chooseBook }, icon("more")));
+  };
+
+  // The photo that was made last, and what became of it.
+  let last = null;
+  const drawLast = () => {
+    const pages = last?.pages?.filter((p) => p.state !== "discarded") ?? [];
+    const settled = pages.length && pages.every((p) => p.ready && p.state !== "pending");
+    const filed = settled && pages.every((p) => p.state === "filed");
+    const same = filed && new Set(pages.map((p) => p.notebook)).size === 1;
+    const text = !last ? "" : last.error ? t(`e_${last.error}`) : last.failed ? t("job_failed")
+      : same ? t(pages.length > 1 ? "copied_pages" : "copied_page", { book: notebook(pages[0].notebook)?.title || pages[0].code, n: pages.map(numberOf).join(", ") })
+      : filed ? t("copied_to", { list: pages.map(pageLabel).join(", ") }) : settled ? t("copied_sort") : t(last.pages ? "copied_reading" : "copied_kept");
+    if (says.dataset.text === text) return;
+    says.dataset.text = text;
+    says.replaceChildren(h("span", {}, text), ...(settled ? [
+      h("button", { class: "quiet", onclick: remove }, t("delete_photo")), h("a", { href: filed ? `#/page/${pages[0].id}` : "#/review" }, t(filed ? "open_page" : "sort"))] : []));
+  };
+  const remove = act(async () => {
+    for (const p of last.pages) await api("DELETE", `versions/${p.id}`);
+    last = null;
+    drawLast();
+    toast(t("trashed"));
+    await tick();
+  });
+
+  /** Show how the page is copied: its ink appears on ruled paper. The camera goes on behind it. */
+  const copyInk = (ink) => {
+    stage.querySelector(".copying")?.remove();
+    const sheet = h("div", { class: "copying", "aria-hidden": "true" }, h("div", { class: "ruled" }, ink));
+    look(sheet, { shape: ink.width / ink.height });
+    stage.append(sheet);
+    setTimeout(() => sheet.remove(), 2000);
+  };
 
   const startCamera = async () => {
     hint.replaceChildren();
@@ -503,44 +611,70 @@ async function capture() {
     }
   };
 
+  let page = null; // The corners of the page in view
+  /** Marks around the page, like the corners that hold a picture in an album. */
+  const drawCorners = (corners, color) => {
+    const sharp = Math.min(devicePixelRatio, 2);
+    outline.width = video.clientWidth * sharp;
+    outline.height = video.clientHeight * sharp;
+    const pen = outline.getContext("2d");
+    pen.lineCap = pen.lineJoin = "round";
+    const at = corners.map(([x, y]) => [x * outline.width, y * outline.height]);
+    const towards = (a, b) => {
+      const part = Math.min(0.3, (30 * sharp) / Math.hypot(b[0] - a[0], b[1] - a[1]));
+      return [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part];
+    };
+    for (const [width, style] of [[6, "#14100d99"], [3, color]]) {
+      pen.lineWidth = width * sharp;
+      pen.strokeStyle = style;
+      pen.beginPath();
+      at.forEach((corner, i) => {
+        pen.moveTo(...towards(corner, at[(i + 3) % 4]));
+        pen.lineTo(...corner);
+        pen.lineTo(...towards(corner, at[(i + 1) % 4]));
+      });
+      pen.stroke();
+    }
+  };
+
   const watch = () => {
     if (!video.isConnected || !video.srcObject) return;
     if (video.videoWidth && !document.hidden) {
       const seen = camera.inspect(video);
-      hint.textContent = t(seen.warning ?? "steady");
+      page = seen.outline;
+      const inside = page?.every(([x, y]) => x > 0.015 && y > 0.015 && x < 0.985 && y < 0.985);
+      hint.textContent = t(seen.warning ?? (inside ? (spread ? "in_view_spread" : "in_view") : page ? "not_in_view" : "steady"));
       hint.classList.toggle("warn", Boolean(seen.warning));
-      stage.style.setProperty("--ratio", `${video.videoWidth} / ${video.videoHeight}`);
-      outline.width = video.clientWidth;
-      outline.height = video.clientHeight;
-      if (seen.outline) {
-        const pen = outline.getContext("2d");
-        pen.beginPath();
-        seen.outline.forEach(([x, y]) => pen.lineTo(x * outline.width, y * outline.height));
-        pen.closePath();
-        pen.lineWidth = 3;
-        pen.strokeStyle = seen.warning ? "#ffb454" : "#7fe0b0";
-        pen.stroke();
-      }
+      stage.style.setProperty("--ratio", video.videoWidth / video.videoHeight);
+      drawCorners(page ?? [[0.05, 0.04], [0.95, 0.04], [0.95, 0.96], [0.05, 0.96]], seen.warning ? "#ffb454" : inside ? "#8ff0bd" : "#fffcf8");
     }
     setTimeout(watch, 220);
   };
 
   shutter.onclick = act(async () => {
+    const written = page && camera.ink(video, page);
     const blob = await camera.take(video);
     stage.classList.remove("flash");
     void stage.offsetWidth; // Restart the animation.
     stage.classList.add("flash");
     navigator.vibrate?.(20);
-    await keep(blob);
+    last = { id: send(blob), pages: null };
+    drawLast();
+    if (written) copyInk(written);
   });
 
   const notice = h("div");
   let sentPages = [];
   const list = follow(h("div", { class: "strip" }), () => sentPages);
+  const side = h("div", { class: "side" }, notice, h("h2", {}, t("recent")), list);
+  const today = h("button", { onclick: () => side.scrollIntoView({ behavior: "smooth" }) }, t("latest"));
+  const finder = h("div", { class: "finder" }, top,
+    h("div", { class: "desk" }, h("div", { class: "bar" }, h("span", {}, longDay(iso(new Date()), { day: "numeric", month: "long" })), mode), stage, says),
+    h("div", { class: "controls" }, low, h("button", { onclick: () => files.click() }, t("upload")), shutter, today), files);
   const view = h("section", { class: "capture", "data-wide": "1" },
-    h("div", { class: "finder" }, h("div", { class: "bar" }, mode, chip), stage,
-      h("div", { class: "bar controls" }, h("button", { onclick: () => files.click() }, t("upload")), shutter, h("span")), files),
-    h("div", { class: "side" }, notice, h("h2", {}, t("recent")), list));
+    finder, side);
+  drawBook();
+  drawLast();
 
   // Pages already checked when this screen opened need no message.
   let told = null;
@@ -554,16 +688,25 @@ async function capture() {
     told = new Set([...(told ?? []), ...checked.map((p) => p.id)]);
   };
 
+  let newest = null;
   let urls = [];
   const update = async () => {
-    const waiting = await outbox.all();
+    const waiting = [...outgoing];
     let recent = [];
-    if (state.open && state.online) recent = await api("GET", "recent", null, { refresh: true }).then((list) => { warn(list); return list; }).catch(() => []);
+    recent = await api("GET", "recent", null, { refresh: true }).then((list) => { warn(list); return list; }).catch(() => []);
+    const refused = last && waiting.find((p) => p.id === last.id)?.error;
+    if (last) last = { ...last, error: refused };
+    const mine = last && recent.find((c) => c.client === last.id);
+    if (mine) last = { ...last, pages: mine.pages, failed: mine.job === "failed" && !mine.pages.length };
+    drawLast();
+    if (recent[0] && recent[0].id !== newest) {
+      newest = recent[0].id;
+      const day = iso(new Date());
+      api("GET", `times?from=${seconds(day)}&to=${seconds(plusDays(day, 1))}`).then((times) => { today.textContent = times.length ? t("n_today", { n: times.length }) : t("latest"); }).catch(() => {});
+    }
     urls.forEach((u) => URL.revokeObjectURL(u));
     urls = [];
     const notes = [];
-    if (!state.online) notes.push(t("offline"));
-    else if (!state.open && waiting.length) notes.push(t("locked_pending"));
     if (state.open && !active().length) notes.push(t("no_notebooks_yet"));
     if (state.problem?.startsWith("ollama")) notes.push(problem(state.problem));
     notice.replaceChildren(...notes.map((n) => h("p", { class: "notice" }, n)),
@@ -576,8 +719,9 @@ async function capture() {
       // Browsers can't show a PDF, and most no HEIC.
       preview.onerror = () => preview.replaceWith(h("i", { class: "blank" }));
       return h("div", { class: "shot" }, preview,
-        h("span", { class: p.error ? "bad" : "" }, p.error ? t(`e_${p.error}`) : t("on_phone")),
-        p.error && h("button", { class: "quiet", onclick: async () => { await outbox.remove(p.id); update(); } }, t("remove")));
+        h("span", { class: p.error ? "bad" : "" }, p.error ? t(`e_${p.error}`) : t("on_way")),
+        p.error === "not_sent" && h("button", { class: "quiet", onclick: () => { delete p.error; update(); sendWaiting(); } }, t("try_again")),
+        p.error && h("button", { class: "quiet", onclick: () => { outgoing = outgoing.filter((o) => o !== p); update(); } }, t("remove")));
     });
     sentPages = recent.flatMap((c) => c.pages.map((p) => p.id));
     const sent = recent.flatMap((c) => {
@@ -616,18 +760,13 @@ function problem(key) {
   return `${t(`problem_${key}`)} ${t("next_try", { time: next.toLocaleTimeString(language(), { hour: "2-digit", minute: "2-digit" }) })}`;
 }
 
-/** Ask, then delete a photo that is in no notebook. */
+/** Move a page or photo to the trash. It can be put back, so nothing is asked. */
 function deleteButton(path, done) {
-  return h("button", { class: "quiet bad", onclick: () => {
-    const box = dialog(t("delete_photo"), h("p", {}, t("delete_sure")), h("div", { class: "actions" },
-      h("button", { class: "primary", onclick: act(async () => {
-        await api("DELETE", path);
-        box.close();
-        toast(t("deleted"));
-        await done();
-      }) }, t("delete_yes")),
-      h("button", { onclick: () => box.close() }, t("delete_no"))));
-  } }, t("delete_photo"));
+  return h("button", { class: "quiet bad", onclick: act(async () => {
+    await api("DELETE", path);
+    toast(t("trashed"));
+    await done();
+  }) }, t("delete_photo"));
 }
 
 // ---------- choosing and filing ----------
@@ -640,11 +779,33 @@ const ART = [
   { name: "taipei", title: "#8c2f1d", banner: "#fbe9d6", band: "#8c2f1d", tab: "#8c2f1d" },
   { name: "recipes", title: "#a5350f", banner: "#fffaf0", band: "#2d4a2c", tab: "#8a5a12" },
   { name: "night", title: "#f3e9ff", banner: "#131f4d", band: "#c9b8e8", tab: "#4b3f86" },
+  { name: "fuji", title: "#8c2f1d", banner: "#fbf0d8", band: "#8c2f1d", tab: "#8c2f1d" },
+  { name: "cranes", title: "#1f4d49", banner: "#f7ecd2", band: "#b8893b", tab: "#2f625d" },
+  { name: "blossom", title: "#8a3a55", banner: "#fdf3f2", band: "#8a3a55", tab: "#8a3a55" },
+  { name: "bamboo", title: "#211d1d", banner: "#fbf7ea", band: "#211d1d", tab: "#4a4540" },
+  { name: "koi", title: "#0f4147", banner: "#fbf3e6", band: "#d9532c", tab: "#0f4147" },
+  { name: "harbor", title: "#fbe3c4", banner: "#4a1f2e", band: "#c2452a", tab: "#8f3322" },
+  { name: "desert", title: "#9a3b22", banner: "#fdeadb", band: "#2f6a4b", tab: "#a5432a" },
+  { name: "pines", title: "#1f4644", banner: "#f1f4ec", band: "#1f4644", tab: "#2f5c59" },
+  { name: "maple", title: "#f8d9a0", banner: "#3b1626", band: "#c5402a", tab: "#7a2436" },
+  { name: "snow", title: "#17386b", banner: "#f3f7fb", band: "#17386b", tab: "#1f4a86" },
+  { name: "mushrooms", title: "#3a3521", banner: "#f4ecd6", band: "#8a5a32", tab: "#5a4f2c" },
+  { name: "meadow", title: "#a32a1c", banner: "#fff7d9", band: "#2f5a34", tab: "#a32a1c" },
+  { name: "reef", title: "#0f5a63", banner: "#fdf2e8", band: "#d9583f", tab: "#0f5a63" },
+  { name: "whale", title: "#e6eef7", banner: "#14294d", band: "#8fb0d4", tab: "#1f3d6b" },
+  { name: "planets", title: "#fbe9cf", banner: "#10161f", band: "#d9683a", tab: "#23384a" },
+  { name: "shapes", title: "#1d1b1a", banner: "#f6eedd", band: "#c22a1e", tab: "#1f4790" },
+  { name: "terrazzo", title: "#35453d", banner: "#fbf7f0", band: "#a8743a", tab: "#4d6257" },
+  { name: "porcelain", title: "#1b3a7a", banner: "#f7fafc", band: "#1b3a7a", tab: "#1b3a7a" },
+  { name: "tea", title: "#7a2f1c", banner: "#f8ecd8", band: "#21402f", tab: "#21402f" },
+  { name: "cats", title: "#211d1d", banner: "#fff4d6", band: "#211d1d", tab: "#7d5506" },
 ];
+/** Notebooks without a choice take one of the first covers, so more covers don't change them. */
+const CLASSIC = 6;
 /** The colors for the user's own picture, until others are chosen. */
 const OWN = { name: "own", title: "#211d1d", banner: "#fbf7ea", band: "#211d1d", tab: "#5a4636" };
 const TITLES = [["#8c2f1d", "red"], ["#8a5a12", "ochre"], ["#1f4a32", "green"], ["#16365c", "blue"], ["#4b3f86", "violet"], ["#211d1d", "black"], ["#ffffff", "white"]];
-const BANNERS = [["#fbf7ea", "ivory"], ["#fbe9d6", "peach"], ["#e3ecd9", "pale_green"], ["#dfe8f1", "pale_blue"], ["#ece4f5", "pale_violet"], ["#1d3560", "blue"], ["#8c2f1d", "red"], ["#211d1d", "black"]];
+const BANNERS = [["#fbf7ea", "ivory"], ["#fbe9d6", "peach"], ["#e3ecd9", "pale_green"], ["#dfe8f1", "pale_blue"], ["#1d3560", "blue"], ["#8c2f1d", "red"], ["#211d1d", "black"]];
 
 /** How light a color looks, and how well two can be told apart: 1 is not at all, 21 is black on white. */
 function brightness(color) {
@@ -660,9 +821,10 @@ function contrast(a, b) {
 function artOf(n) {
   const { art, title, banner } = n.style ?? {};
   const own = art === "own" && n.cover;
-  const base = own ? OWN : ART.find((a) => a.name === art) ?? ART[((n.code.charCodeAt(0) - 65) * 99 + Number(n.code.slice(1)) - 1) % ART.length];
-  const ownPicture = own && (n.picture ?? `/api/notebooks/${n.id}/cover?${n.cover}`);
-  const look = { ...base, title: title ?? base.title, banner: banner ?? base.banner, face: ownPicture || `/art/${base.name}.webp`, wide: ownPicture || `/art/${base.name}-wide.webp` };
+  const base = own ? OWN : ART.find((a) => a.name === art) ?? ART[((n.code.charCodeAt(0) - 65) * 99 + Number(n.code.slice(1)) - 1) % CLASSIC];
+  const ownPicture = own && (n.picture?.face ?? `/api/notebooks/${n.id}/cover?${n.cover}`);
+  const ownWide = own && (n.picture?.wide ?? (n.banner ? `/api/notebooks/${n.id}/banner?${n.banner}` : ownPicture));
+  const look = { ...base, title: title ?? base.title, banner: banner ?? base.banner, face: ownPicture || `/art/${base.name}.webp`, wide: ownWide || `/art/${base.name}-wide.webp` };
   // White words must be readable on the tab.
   if (title || banner) look.tab = [look.title, look.banner].find((c) => contrast(c, "#ffffff") >= 4.5) ?? base.tab;
   return look;
@@ -686,8 +848,9 @@ function book(n, chips, left, right, extra = "") {
   const art = n && artOf(n);
   const picture = () => h("img", { class: "banner-art", src: art.wide, alt: "" });
   const frame = h("div", { class: "frame" },
-    n && h("header", { class: "banner" }, picture(), h("h1", { class: "plate" }, h("a", { href: `#/notebook/${n.id}` }, n.title || n.code))),
-    n && chips.some(Boolean) && h("div", { class: "chips" }, chips),
+    n && h("header", { class: "banner" }, picture(), h("h1", { class: "plate" }, h("a", { href: `#/notebook/${n.id}` }, n.title || n.code)),
+      h("a", { class: "round phone", href: "#/notebooks", "aria-label": t("notebooks") }, icon("back")), moreButton()),
+    n && chips.some(Boolean) && h("div", { class: "chips for-menu" }, chips),
     h("div", { class: "leaves" }, h("div", { class: "leaf left" }, left), h("div", { class: "leaf right" }, right)),
     n && h("div", { class: "banner low", "aria-hidden": "true" }, picture()));
   if (n) look(frame, colors(art));
@@ -732,13 +895,22 @@ async function review() {
   const [list] = await Promise.all([api("GET", "review"), loadNotebooks()]);
   if (!list.length) return h("section", {}, h("h1", {}, t("review")), h("div", { class: "empty" }, h("h2", {}, t("review_empty")), h("p", {}, t("review_empty_sub"))));
   const box = follow(h("div", { class: "stack to-sort" }), () => list.map((p) => p.id));
-  const view = h("section", {}, h("div", { class: "head" }, h("h1", {}, t("review")), layoutChoice("review", () => draw())), box);
+  // The server sends the oldest first.
+  const ascending = () => liked("up-review", "1") === "1";
+  const direction = h("button", { type: "button", onclick: () => { like("up-review", ascending() ? "0" : "1"); list.reverse(); draw(); } });
+  if (!ascending()) list.reverse();
+  const count = h("p", { class: "muted", role: "status" });
+  const gone = (p) => { list.splice(list.indexOf(p), 1); count.textContent = countPages(list.length); };
+  const view = h("section", {}, h("div", { class: "head" }, h("h1", {}, t("review")), layoutChoice("review", () => draw())), h("div", { class: "head" }, count, direction), box);
   const draw = () => {
     const thumbs = liked("layout-review", "list") === "thumbs";
     if (thumbs) view.dataset.wide = "1";
     else delete view.dataset.wide;
     main.className = thumbs ? "wide" : "";
-    box.replaceChildren(...(thumbs ? [h("div", { class: "tiles" }, list.map((p) => tile({ ...p, check: false }, whatToDo(p))))] : list.map(question)));
+    direction.replaceChildren(icon(ascending() ? "up" : "down"), t(ascending() ? "oldest_first" : "newest_first"));
+    count.textContent = countPages(list.length);
+    const day = (p) => longDay(iso(new Date(p.created * 1000)), { day: "numeric", month: "short" });
+    box.replaceChildren(...(thumbs ? [h("div", { class: "tiles" }, list.map((p) => tile({ ...p, check: false }, whatToDo(p), day(p))))] : list.map((p) => question(p, gone))));
   };
   draw();
   return view;
@@ -753,10 +925,11 @@ function whatToDo(p) {
   return t(q.kind === "which" ? "q_which" : "q_unsorted");
 }
 
-function question(p) {
+function question(p, gone) {
   const card = h("article", { class: "question" });
   const done = async () => {
     card.remove();
+    gone(p);
     await tick();
     if (!main.querySelector(".question")) show();
   };
@@ -767,12 +940,12 @@ function question(p) {
 }
 
 /** Ask where a page belongs. */
-function ask(p, done) {
+function ask(p, done, deleted = done) {
   const q = p.question ?? {};
   const candidates = (q.candidates ?? []).map(notebook).filter(Boolean);
   const other = h("button", { onclick: () => chooseNotebook(p.id, q.number ?? p.number, done) }, t("other_notebook"));
   const later = h("button", { class: "quiet", onclick: act(async () => { await api("POST", `versions/${p.id}/unsort`); done(); }) }, t("later"));
-  const remove = p.state === "filed" ? null : deleteButton(`versions/${p.id}`, done);
+  const remove = p.state === "filed" ? null : deleteButton(`versions/${p.id}`, deleted);
   const body = h("div", { class: "stack" });
 
   if (p.state === "filed") {
@@ -829,16 +1002,24 @@ async function lastDay() {
 }
 
 /** Register a notebook, or change an existing one: its title, colors and cover. */
-function notebookForm({ id, code, title = "", style, cover: file, pages = 0 }) {
+function notebookForm({ id, code, title = "", style, cover: file, banner, pages = 0 }) {
   const n = { id, code: code ?? state.next, title, pages, cover: file, picture: null, style: { art: null, title: null, banner: null, ...style } };
-  let mine = null; // A picture that was just chosen
+  // The user's own pictures: the one in use, and those chosen or painted just now with their files.
+  const owns = [];
+  if (file) {
+    const { face, wide } = artOf({ id, code: n.code, cover: file, banner, style: { art: "own" } });
+    owns.push({ face, wide });
+  }
+  n.picture = owns[0] ?? null;
   let sent = null;
   const save = act(async (event) => {
     const form = new FormData(event.target);
     // Kept across attempts, so a failed photo doesn't register a second notebook.
     id ??= (await api("POST", "notebooks", { title: n.title, code: code ?? null })).id;
-    if (mine && n.style.art === "own" && sent !== mine) {
-      await api("PUT", `notebooks/${id}/cover?cut=${cut.checked}`, mine);
+    const mine = n.picture;
+    if (mine?.file && n.style.art === "own" && sent !== mine) {
+      await api("PUT", `notebooks/${id}/cover?cut=${!mine.painted && cut.checked}`, mine.file);
+      if (mine.painted) await api("PUT", `notebooks/${id}/banner`, mine.painted);
       sent = mine;
     }
     await api("PATCH", `notebooks/${id}`, { title: n.title, style: n.style });
@@ -854,10 +1035,8 @@ function notebookForm({ id, code, title = "", style, cover: file, pages = 0 }) {
     const art = artOf(n);
     shown.replaceChildren(cover(n), look(h("div", { class: "banner", "aria-hidden": "true" }, h("img", { class: "banner-art", src: art.wide, alt: "" }), h("span", { class: "plate" }, n.title || n.code)), colors(art)));
     poor.hidden = contrast(art.title, art.banner) >= 3;
-    for (const b of pictures.querySelectorAll("button[data-art]")) b.setAttribute("aria-pressed", String(b.dataset.art === art.name));
-    own.hidden = !n.cover;
-    own.firstChild.src = n.cover ? n.picture ?? `/api/notebooks/${id}/cover?${n.cover}` : "";
-    cutting.hidden = !mine || art.name !== "own";
+    for (const b of pictures.children) b.setAttribute("aria-pressed", String(b.dataset.art === art.name && (art.name !== "own" || b.picture === n.picture)));
+    cutting.hidden = art.name !== "own" || !n.picture?.file || Boolean(n.picture.painted);
     for (const row of [titles, banners]) row.update(art);
   };
 
@@ -880,31 +1059,102 @@ function notebookForm({ id, code, title = "", style, cover: file, pages = 0 }) {
 
   const choose = (art) => { n.style.art = art; draw(); };
   const pictureButton = (art, src) => h("button", { type: "button", "data-art": art, "aria-label": t(`art_${art}`), title: t(`art_${art}`), onclick: () => choose(art) }, h("img", { src, alt: "" }));
-  const own = pictureButton("own", "");
-  const upload = h("input", { type: "file", accept: PHOTOS, hidden: true, onchange: () => {
-    if (!upload.files[0]) return;
-    mine = upload.files[0];
-    if (n.picture) URL.revokeObjectURL(n.picture);
-    n.picture = URL.createObjectURL(mine);
+  const ownButton = (picture) => {
+    const b = pictureButton("own", picture.face);
+    b.picture = picture;
+    b.addEventListener("click", () => { n.picture = picture; draw(); });
+    return b;
+  };
+  /** A new picture stands first and is chosen at once. */
+  const addOwn = (picture) => {
+    owns.push(picture);
+    n.picture = picture;
     n.cover = "new";
+    pictures.prepend(ownButton(picture));
     choose("own");
+  };
+  // A wide picture chosen together with another one is its banner.
+  const upload = h("input", { type: "file", accept: PHOTOS, multiple: true, hidden: true, onchange: async () => {
+    const files = [...upload.files].slice(0, 2);
+    upload.value = "";
+    const shape = (file) => createImageBitmap(file).then((b) => b.width / b.height, () => 0);
+    const shapes = await Promise.all(files.map(shape));
+    const wide = files.length === 2 ? files[shapes[0] > shapes[1] ? 0 : 1] : null;
+    const banner = wide && Math.max(...shapes) > 2 ? wide : null;
+    const file = files.find((f) => f !== banner);
+    if (!file) return;
+    const face = URL.createObjectURL(file);
+    addOwn({ face, wide: banner ? URL.createObjectURL(banner) : face, file, painted: banner });
   } });
   const cut = h("input", { type: "checkbox" });
   const cutting = h("label", { class: "check" }, cut, h("span", {}, t("cut_cover")));
-  const pictures = h("div", { class: "pictures", role: "group", "aria-label": t("cover_picture") }, own, ART.map((a) => pictureButton(a.name, `/art/${a.name}.webp`)));
+  const pictures = h("div", { class: "pictures", role: "group", "aria-label": t("cover_picture") }, owns.map(ownButton), ART.map((a) => pictureButton(a.name, `/art/${a.name}.webp`)));
 
-  const box = dialog(id ? t("design_cover") : t("add_notebook"), h("form", { class: "design", onsubmit: save }, shown,
+  // Painting goes on while the user chooses colors, and also when this is closed.
+  const wish = h("textarea", { rows: "2", maxlength: "600", placeholder: t("paint_hint"), "aria-label": t("paint_new") });
+  const paintSays = h("p", { class: "muted", role: "status" }, t("paint_help"));
+  const paintButton = h("button", { type: "button" }, t("paint"));
+  const painting = (on) => { paintButton.disabled = on; paintButton.textContent = t(on ? "painting" : "paint"); };
+  let shownPainting = null;
+  const watchPainting = async (started) => {
+    let job;
+    do {
+      job = await api("GET", "paint", null, { refresh: true }).catch(() => null);
+      if (!box.open || !job) return painting(false);
+      const busy = job.state === "waiting" || job.state === "painting";
+      painting(busy);
+      if (!busy) break;
+      paintSays.textContent = t(job.state === "waiting" ? "paint_waits" : "paint_works");
+      await new Promise((done) => setTimeout(done, 1500));
+    } while (box.open);
+    if (job.state === "failed" && started) paintSays.textContent = t(`e_${job.error}`);
+    if (job.state !== "done" || shownPainting === job.id) return;
+    const [face, wide] = await Promise.all(["cover", "banner"].map((which) => fetch(`/api/paint/${job.id}/${which}`).then((r) => (r.ok ? r.blob() : null)).catch(() => null)));
+    if (!box.open || !face || !wide) return;
+    shownPainting = job.id;
+    const picture = { face: URL.createObjectURL(face), wide: URL.createObjectURL(wide), file: face, painted: wide };
+    paintSays.textContent = t("paint_done");
+    if (started) return addOwn(picture);
+    // Painted before: offered, but nothing is changed.
+    owns.push(picture);
+    const b = ownButton(picture);
+    b.addEventListener("click", () => { n.cover ??= "new"; draw(); });
+    pictures.prepend(b);
+    draw();
+  };
+  paintButton.addEventListener("click", async () => {
+    if (!wish.value.trim()) return wish.focus();
+    painting(true);
+    try {
+      await api("POST", "paint", { text: wish.value });
+      await watchPainting(true);
+    } catch (e) {
+      painting(false);
+      paintSays.textContent = e instanceof ApiError ? e.message : t("e_internal");
+    }
+  });
+
+  // On a phone one part at a time, under the preview.
+  const part = (name, ...content) => h("div", { class: "part", "data-part": name }, content);
+  const inside = h("input", { type: "file", name: "inside", accept: PHOTOS, hidden: true, onchange: () => { insideName.textContent = inside.files[0]?.name ?? ""; } });
+  const insideName = h("span", { class: "muted" });
+  const box = dialog(id ? t("design_cover") : t("add_notebook"), h("form", { class: "design", onsubmit: save },
+    h("div", { class: "design-top" }, shown,
+      h("div", { class: "phone" }, segments(t("design_cover"), ["title", "picture", "paint", "colors"].map((name) => [name, t(`part_${name}`)]), id ? "picture" : "title", (name) => { box.dataset.part = name; box.scrollTo(0, 0); }))),
     h("div", { class: "stack" },
-      !id && h("div", { class: "newcode" }, h("p", {}, t("next_code")), tag(n.code, "huge")),
-      field(t("title_on_banner"), h("input", { value: title, maxlength: "120", placeholder: t("title_hint"), autocomplete: "off", oninput: (e) => { n.title = e.target.value.trim(); draw(); } })),
-      h("div", { class: "part" }, h("span", {}, t("cover_picture")), pictures, h("button", { type: "button", onclick: () => upload.click() }, icon("plus"), t("my_picture")), upload, cutting),
-      h("div", { class: "part" }, h("span", {}, t("title_color")), titles),
-      h("div", { class: "part" }, h("span", {}, t("banner_color")), banners), poor,
-      field(t("inside_photo"), h("input", { type: "file", name: "inside", accept: PHOTOS }), t("inside_help")),
-      h("button", { class: "primary" }, t("save")))));
+      !id && part("title", h("div", { class: "newcode" }, h("p", {}, t("next_code")), tag(n.code, "huge"))),
+      part("title", field(t("title_on_banner"), h("input", { value: title, maxlength: "120", placeholder: t("title_hint"), autocomplete: "off", oninput: (e) => { n.title = e.target.value.trim(); draw(); } }))),
+      part("picture", h("span", {}, t("cover_picture")), h("button", { type: "button", onclick: () => upload.click() }, icon("plus"), t("my_picture")), upload, cutting, pictures),
+      part("paint", h("span", {}, t("paint_new")), wish, h("div", { class: "painter" }, paintButton, paintSays)),
+      part("colors", h("span", {}, t("title_color")), titles),
+      part("colors", h("span", {}, t("banner_color")), banners), poor,
+      part("title", h("span", {}, t("inside_photo")), h("div", { class: "painter" }, h("button", { type: "button", onclick: () => inside.click() }, t("choose_photo")), insideName), inside, h("small", {}, t("inside_help"))),
+      h("div", { class: "saving" }, h("button", { class: "primary" }, t("save"))))));
+  box.dataset.part = id ? "picture" : "title";
   box.classList.add("designer");
-  box.addEventListener("close", () => n.picture && URL.revokeObjectURL(n.picture));
+  box.addEventListener("close", () => owns.forEach((p) => p.file && [p.face, p.wide].forEach((url) => URL.revokeObjectURL(url))));
   draw();
+  watchPainting(false);
 }
 
 async function notebookPages(id) {
@@ -920,11 +1170,11 @@ async function notebookPages(id) {
   const notes = h("div", { class: "stack notes" },
     h("p", { class: "note" }, tag(n.code), " ", countPages(pages.length), ranges && `. ${t("missing", { list: ranges })}`),
     !n.paper && h("p", { class: "notice" }, t("paper_missing")), readingNow(),
-    h("div", { class: "actions" },
+    h("div", { class: "actions for-menu" },
       pages.length > 0 && h("button", { class: "quiet", onclick: act(() => readAgain({ notebook: id })) }, t("read_notebook")),
       h("button", { class: "quiet", onclick: act(async () => { await api("PATCH", `notebooks/${id}`, { archived: !n.archived }); show(); }) }, t(n.archived ? "unarchive" : "archive"))));
   const view = pages.length
-    ? book(n, chips, [find.controls, notes], [find.tools, find.bar, find.list])
+    ? book(n, chips, [wideScreen.matches && find.controls, notes], [find.tools, find.bar, find.top, !wideScreen.matches && find.controls, find.list])
     : book(n, chips, notes, h("div", { class: "empty" }, h("h2", {}, t("notebook_empty")), !n.archived && h("button", { class: "primary", onclick: () => { batch = n; location.hash = "#/capture"; } }, t("capture_into"))));
   if (pages.length) view.addEventListener("shown", find.start);
   return view;
@@ -1007,7 +1257,7 @@ function exportPages(which, count, name) {
 // One for each notebook, and 0 for all of them.
 const seeks = new Map();
 function seekIn(id) {
-  if (!seeks.has(id)) seeks.set(id, { words: "", from: "", to: "", todos: false, notebook: "", month: null });
+  if (!seeks.has(id)) seeks.set(id, { words: "", from: "", to: "", todos: false, notebook: "", month: null, step: null, trail: [] });
   return seeks.get(id);
 }
 let lastWords = ""; // To mark them on the page that is opened next.
@@ -1018,6 +1268,23 @@ const longDay = (day, how) => fromIso(day).toLocaleDateString(language(), how);
 /** Whether 3/4 is the third of April here, or the fourth of March. */
 const dayFirst = new Intl.DateTimeFormat(navigator.language).formatToParts(new Date()).findIndex((p) => p.type === "day")
   < new Intl.DateTimeFormat(navigator.language).formatToParts(new Date()).findIndex((p) => p.type === "month");
+
+const STEPS = ["year", "month", "week", "day"];
+/** The first and last day of the year, month or week with this day. */
+function periodOf(day, size) {
+  const [y, m] = day.split("-").map(Number);
+  if (size === "year") return { from: `${day.slice(0, 4)}-01-01`, to: `${day.slice(0, 4)}-12-31` };
+  if (size === "month") return wholeMonth(y, m);
+  return size === "week" ? wholeWeek(day) : { from: day, to: day };
+}
+/** A period in words: the large ones first, then those below. Nobody needs to be told the year it is now. */
+function nameOf({ from, to }, size, today) {
+  const year = from.slice(0, 4) === today.slice(0, 4) ? undefined : "numeric";
+  if (size === "year") return [longDay(from, { year: "numeric" })];
+  if (size === "month") return [longDay(from, { month: "long" }), longDay(from, { year: "numeric" })];
+  if (size === "week") return [new Intl.DateTimeFormat(language(), { day: "numeric", month: "short", year }).formatRange(fromIso(from), fromIso(to))];
+  return [String(Number(from.slice(8))), longDay(from, { weekday: "long" }), longDay(from, { month: "short", year })];
+}
 
 function spanOfDays(from, to) {
   const format = new Intl.DateTimeFormat(language(), { day: "numeric", month: "long", year: "numeric" });
@@ -1043,7 +1310,7 @@ function entry(p, { time, date, book } = {}) {
       hits ? h("p", {}, p.parts.map(([text, hit]) => (hit ? h("mark", {}, text) : text))) : p.summary && h("p", { class: "sum" }, p.summary),
       p.todos.length > 0 && h("ul", { class: "todos" }, p.todos.slice(0, 4).map((x) => h("li", {}, x))),
       p.near && h("small", {}, t("near"))),
-    p.code && tag(pageLabel(p), p.check ? "unsure" : ""));
+    p.code && (p.about || opening) && tag(pageLabel(p), p.check ? "unsure" : ""));
 }
 
 /** A calendar, dates and words on one side, and the pages that fit on the other. */
@@ -1078,7 +1345,39 @@ function finder(id) {
     fold.setAttribute("aria-expanded", String(!folded()));
     list.closest(".book")?.classList.toggle("no-dates", folded());
   };
-  const tools = h("div", { class: "tools" }, fold, sorting, layoutChoice(place, () => redraw()));
+  // How much time stands together. Going closer to one period doesn't change what the user likes.
+  const step = () => st.step ?? liked("step", "day");
+  const steps = h("div", { class: "steps" });
+  const drawSteps = () => {
+    steps.replaceChildren(segments(t("group_by"), STEPS.map((s) => [s, t(`step_${s}`)]), step(), (value) => {
+      like("step", value);
+      st.step = null;
+      redraw();
+    }));
+  };
+  drawSteps();
+  const closer = (period) => {
+    const { from: a, to: b } = wanted();
+    const now = { from: a, to: b, step: st.step };
+    pick(period.from, period.to, [...st.trail, now], STEPS[STEPS.indexOf(step()) + 1]);
+    (wideScreen.matches ? list.closest(".book") : top)?.scrollIntoView();
+  };
+  const outAgain = () => {
+    const before = st.trail.at(-1);
+    pick(before.from, before.to, st.trail.slice(0, -1), before.step);
+  };
+  const layout = layoutChoice(place, () => redraw());
+  const tools = h("div", { class: "tools" }, fold, sorting, steps, layout);
+  // On a phone there is one line: how many pages, and two buttons for the rest.
+  const status = h("div", { class: "status" });
+  const names = new Map([[sorting, "order"], [steps, "group_by"], [layout, "layout"]]);
+  const top = h("div", { class: "top" }, status, h("div", { class: "phone" },
+    h("button", { type: "button", class: "round", "aria-label": t("find"), title: t("find"), "aria-expanded": "false", onclick: (e) => {
+      controls.open = !controls.open;
+      e.currentTarget.setAttribute("aria-expanded", String(controls.open));
+      if (controls.open) controls.scrollIntoView({ block: "start" });
+    } }, icon("search")),
+    h("button", { type: "button", class: "round", "aria-label": t("view"), title: t("view"), onclick: () => borrow(t("view"), [...names.keys()], (el) => h("div", { class: "part" }, h("span", {}, t(names.get(el))), el)) }, icon("tune"))));
 
   // Tapping a page opens it, or chooses it while `chosen` is a set.
   let chosen = null;
@@ -1113,13 +1412,15 @@ function finder(id) {
     const typed = readDates(input.value, new Date(), dayFirst);
     return typed ?? { from: st.from, to: st.to, rest: input.value.trim() };
   };
-  const pick = (a, b) => {
+  const pick = (a, b, trail = [], step = trail.length ? st.step : null) => {
     // Now the calendar decides, so a typed date would only be in the way.
     const typed = readDates(input.value, new Date(), dayFirst);
     if (typed) input.value = typed.rest;
     if (!id) $("#nav input").value = input.value;
     [st.from, st.to] = a && b && a > b ? [b, a] : [a, b];
     st.month = null;
+    Object.assign(st, { trail, step });
+    drawSteps();
     run();
   };
 
@@ -1189,25 +1490,35 @@ function finder(id) {
   const draw = (want, { total, unread }) => {
     // Found pages come in the order in which they fit.
     sorting.hidden = Boolean(want.rest);
+    steps.hidden = Boolean(want.rest) || order() === "number";
     const span = want.from || want.to ? spanOfDays(want.from, want.to) : "";
-    const status = h("div", { class: "status" }, h("p", { role: "status" }, h("strong", {}, total ? countPages(total) : t("found_none")), span && ` · ${span}`),
-      (span || want.rest || todos.checked) && h("button", { type: "button", class: "quiet", onclick: () => { input.value = ""; todos.checked = false; pick("", ""); } }, t("show_all")));
+    status.replaceChildren(...[h("p", { role: "status" }, h("strong", {}, total ? countPages(total) : t("found_none")), span && ` · ${span}`),
+      !steps.hidden && st.trail.length > 0 && h("button", { type: "button", class: "quiet", onclick: outAgain }, icon("back"), t("back")),
+      (span || want.rest || todos.checked) && h("button", { type: "button", class: "quiet", onclick: () => { input.value = ""; todos.checked = false; pick("", ""); } }, t("show_all"))].filter(Boolean));
     const thumbs = liked(`layout-${place}`, "list") === "thumbs";
     const some = (group, how) => (thumbs
-      ? h("div", { class: "tiles" }, group.map((p) => tile(p, id ? numberOf(p) : p.code ? pageLabel(p) : t("not_filed"))))
+      ? h("div", { class: "tiles" }, group.map((p) => tile(p, id ? numberOf(p) : p.code ? pageLabel(p) : t("not_filed"), how.date && !steps.hidden && longDay(iso(new Date(p.created * 1000)), { day: "numeric", month: "short" }))))
       : h("div", { class: "entries" }, group.map((p) => peek.on(entry(p, { ...how, book: !id }), p))));
     const rows = [];
     if (want.rest || order() === "number") {
       rows.push(some(pages, { date: true }));
     } else {
-      const byDay = Map.groupBy(pages, (p) => iso(new Date(p.created * 1000)));
-      for (const [day, group] of byDay) {
-        rows.push(h("section", { class: "day" }, h("h3", {}, h("b", {}, String(Number(day.slice(8)))),
-          h("span", {}, longDay(day, { weekday: "long" })), h("span", {}, longDay(day, { month: "short", year: day.slice(0, 4) === today.slice(0, 4) ? undefined : "numeric" }))),
-          some(group, { time: true })));
-      }
+      const size = step();
+      const groups = [...Map.groupBy(pages, (p) => periodOf(iso(new Date(p.created * 1000)), size).from)];
+      groups.forEach(([first, group], i) => {
+        const whole = periodOf(first, size);
+        // Only the part that is looked at: a week may reach into the next month.
+        const period = { from: want.from > whole.from ? want.from : whole.from, to: want.to && want.to < whole.to ? want.to : whole.to };
+        const [big, ...under] = nameOf(period, size, today);
+        // The last one may go on beyond the pages that are shown.
+        const count = (i < groups.length - 1 || total === pages.length) && h("small", {}, countPages(group.length));
+        const name = [h("b", {}, big), under.map((words) => h("span", {}, words)), count];
+        rows.push(h("section", { class: size === "day" ? "day" : "day long" },
+          h("h3", {}, size === "day" ? name : h("button", { type: "button", class: "closer", title: t(`closer_${size}`), onclick: () => closer(period) }, h("span", {}, name), icon("next"))),
+          some(group, size === "day" ? { time: true } : { date: true })));
+      });
     }
-    list.replaceChildren(status, ...rows,
+    list.replaceChildren(...rows,
       ...(total > pages.length ? [h("p", { class: "muted" }, t(ascending() ? "oldest_only" : "newest_only", { n: pages.length }))] : []),
       ...(unread > 0 ? [h("p", { class: "muted" }, t("still_reading", { n: unread }))] : []));
     drawChoice();
@@ -1225,17 +1536,18 @@ function finder(id) {
     h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); clearTimeout(timer); run(); input.blur(); } },
       h("label", { class: "words" }, icon("search"), input), calendar,
       h("div", { class: "actions quick" }, quick.map(([name, span]) => h("button", { type: "button", onclick: () => pick(span.from, span.to) }, t(name)))), more));
-  // Folded away on a phone, where the pages of a notebook matter more.
-  controls.open = !id || wideScreen.matches || Boolean(st.words || st.from || st.to || st.todos);
-  return { controls, tools, bar, list, input, choose, start: () => { drawFold(); st.month = null; run(); } };
+  // Folded away on a phone, where the pages matter more.
+  controls.open = wideScreen.matches || Boolean(st.words || st.from || st.to || st.todos);
+  return { controls, tools, top, bar, list, input, choose, start: () => { drawFold(); st.month = null; run(); } };
 }
 const wideScreen = matchMedia("(min-width: 860px)");
-wideScreen.addEventListener("change", () => { if (wideScreen.matches) document.querySelectorAll(".seek").forEach((d) => { d.open = true; }); });
+// The parts of a list have other places on a phone.
+wideScreen.addEventListener("change", () => { if (state.open && ["notebook", "days", "search"].includes(address()[0])) show(); });
 
 async function days() {
   await loadNotebooks();
   const find = finder(0);
-  const view = book(null, [], [h("h1", {}, t("days")), find.controls], [find.tools, find.list], "all");
+  const view = book(null, [], [h("h1", {}, t("days")), wideScreen.matches && find.controls], [find.tools, find.top, !wideScreen.matches && find.controls, find.list], "all");
   view.addEventListener("shown", () => {
     const top = $("#nav input");
     top.value = find.input.value;
@@ -1421,7 +1733,7 @@ async function pageView(id) {
   const n = p.state === "filed" ? notebook(p.notebook) : null;
   // The pages around this one: those of the list it was opened from, or of its notebook.
   if (!trail?.ids.includes(id)) {
-    trail = n ? { ids: (await api("GET", `notebooks/${n.id}`)).pages.map((o) => o.version), from: `#/notebook/${n.id}` }
+    trail = p.trashed ? { ids: [id], from: "#/trash" } : n ? { ids: (await api("GET", `notebooks/${n.id}`)).pages.map((o) => o.version), from: `#/notebook/${n.id}` }
       : { ids: (await api("GET", "review")).map((o) => o.id), from: "#/review" };
   }
   const { ids, from } = trail;
@@ -1469,8 +1781,8 @@ async function pageView(id) {
   picture.addEventListener("click", () => enlarge(ids.includes(id) ? ids : [id], id));
   const arrow = (step, name) => h("button", { class: `turn ${name}`, "aria-label": t(name), title: t(name), disabled: !(at >= 0 && ids[at + step]), onclick: () => go(step) }, icon(step < 0 ? "back" : "next"));
   const back = notebook(Number(/^#\/notebook\/(\d+)/.exec(from)?.[1]));
-  const pager = h("div", { class: "pager" }, h("a", { href: from }, icon("back"), back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/capture": "recent" }[from] ?? "notebooks")),
-    at >= 0 && ids.length > 1 && h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })));
+  const pager = h("div", { class: "pager" }, h("a", { href: from }, icon("back"), back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/capture": "recent", "#/trash": "trash" }[from] ?? "notebooks")),
+    at >= 0 && ids.length > 1 && h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })), !p.trashed && p.state !== "review" && p.state !== "unsorted" && moreButton());
 
   const text = writing(id, p.text, showLine);
   const filed = p.state === "filed";
@@ -1484,7 +1796,19 @@ async function pageView(id) {
     const next = trail.ids[Math.min(at, trail.ids.length - 1)];
     location.replace(next ? `#/page/${next}` : from);
   };
-  const actions = h("div", { class: "actions" },
+  /** After deleting, back to the list where the page was. This page isn't there any more, also not for "back". */
+  const deleted = async () => {
+    trail = null;
+    location.replace(n ? `#/notebook/${n.id}` : "#/review");
+    await tick();
+  };
+  const actions = p.trashed ? h("div", { class: "actions" }, h("button", { class: "primary", onclick: act(async () => {
+    await api("POST", `versions/${id}/restore`);
+    toast(t("put_back_done"));
+    trail = null;
+    await tick();
+    show();
+  }) }, t("put_back"))) : h("div", { class: `actions ${asks && !filed ? "" : "for-menu"}` },
     !asks && h("button", { class: filed ? "" : "primary", onclick: () => chooseNotebook(id, p.number ?? p.question?.number, async () => { await tick(); show(); }) }, t(filed ? "move" : "choose_notebook")),
     h("button", { onclick: act(async () => {
       const { found } = await api("POST", `versions/${id}/edges`);
@@ -1498,17 +1822,17 @@ async function pageView(id) {
     p.suffix && h("button", { onclick: act(async () => { await api("POST", `versions/${id}/file`, { notebook: p.notebook, number: p.number, new_version: true }); await tick(); show(); }) }, t("same_page", { n: p.number })),
     !n && p.ready && h("button", { onclick: () => exportPages({ pages: [id] }, 1, "page") }, t("export")),
     filed && h("button", { class: "quiet", onclick: act(async () => { await api("POST", `versions/${id}/unsort`); toast(t("undone")); await tick(); show(); }) }, t("undo")),
-    !filed && !asks && deleteButton(`versions/${id}`, async () => { await tick(); location.hash = "#/review"; }));
-  const view = book(n, [
+    (filed || !asks) && deleteButton(`versions/${id}`, deleted));
+  const view = book(p.trashed ? null : n, [
     n && p.ready && h("button", { onclick: () => exportPages({ pages: [id] }, 1, pageLabel(p)) }, t("export"))],
     [pager, tabs, h("div", { class: "turning" }, picture, arrow(-1, "page_before"), arrow(1, "page_after"))],
     h("div", { class: "stack" },
-      h("div", { class: "about-page" }, filed ? tag(pageLabel(p)) : !asks && h("h1", {}, t(p.state === "pending" ? "processing" : p.state === "review" ? "review" : p.state === "discarded" ? "hidden_duplicate" : "q_unsorted")),
-        h("p", { class: "muted" }, t("photographed", { date }))),
+      h("div", { class: "about-page" }, filed ? tag(pageLabel(p)) : !asks && h("h1", {}, t(p.trashed ? "in_trash" : p.state === "pending" ? "processing" : p.state === "review" ? "review" : p.state === "discarded" ? "hidden_duplicate" : "q_unsorted")),
+        h("p", { class: "muted" }, t("photographed", { date }), p.trashed && wasAt(p) && ` · ${wasAt(p)}`)),
       incomplete(p) && h("div", { class: "notice stack" }, h("p", {}, t(`whole_${p.whole}`)), h("div", { class: "actions" },
         h("a", { class: "button", href: "#/capture" }, t("retake")),
         h("button", { onclick: act(async () => { await api("POST", `versions/${id}/whole`); show(); }) }, t("whole_fine")))),
-      asks && h("div", { class: "asking" }, ask(p, answered)),
+      asks && h("div", { class: "asking" }, ask(p, answered, deleted)),
       !filed && actions,
       text.box,
       !asks && p.reasons?.length > 0 && [h("h2", {}, t(filed ? "why" : "why_waiting")), reasons(p)],
@@ -1632,6 +1956,50 @@ function restoreBackup() {
 
 // ---------- settings ----------
 
+// ---------- trash ----------
+
+const wasAt = (p) => {
+  const n = p.was && notebook(p.was.notebook);
+  return n ? t("was_at", { code: pageLabel({ code: n.code, ...p.was }) }) : "";
+};
+
+function emptyTrash(count, done) {
+  return h("button", { class: "bad", disabled: !count, onclick: () => {
+    const box = dialog(t("trash_now"), h("p", {}, t(count === 1 ? "trash_sure_1" : "trash_sure_n", { n: count })), h("p", { class: "muted" }, t("trash_kept")), h("div", { class: "actions" },
+      h("button", { class: "primary", onclick: act(async () => {
+        await api("DELETE", "trash");
+        box.close();
+        toast(t("trash_done"));
+        done();
+      }) }, t("delete_yes")), h("button", { onclick: () => box.close() }, t("delete_no"))));
+  } }, t("trash_now"));
+}
+
+function trashSettings(s) {
+  const days = [...new Set([1, 7, 30, 90, 0, s.trash_days])].sort((a, b) => (a || Infinity) - (b || Infinity));
+  const choice = h("select", { onchange: act(async () => { await api("POST", "trash", Number(choice.value)); toast(t("saved")); }) },
+    days.map((n) => h("option", { value: String(n), selected: n === s.trash_days }, n ? t(n === 1 ? "trash_day_1" : "trash_day_n", { n }) : t("trash_never"))));
+  return h("div", { class: "stack" }, h("h2", {}, t("trash")), h("p", {}, t("trash_help")),
+    field(t("trash_after"), choice, t("trash_after_help")),
+    h("div", { class: "actions" }, h("a", { class: "button", href: "#/trash" }, `${t("trash_open")} (${s.trash})`), emptyTrash(s.trash, show)));
+}
+
+async function trash() {
+  const [{ pages, photos, days }] = await Promise.all([api("GET", "trash"), loadNotebooks()]);
+  const back = h("div", { class: "pager" }, h("a", { href: "#/settings" }, icon("back"), t("settings")));
+  if (!pages.length && !photos.length) return h("section", {}, back, h("h1", {}, t("trash")), h("div", { class: "empty" }, h("h2", {}, t("trash_empty")), h("p", {}, t("trash_empty_sub"))));
+  const left = (x) => {
+    if (!days) return "";
+    const n = Math.max(0, Math.ceil((x.trashed + days * 86400 - Date.now() / 1000) / 86400));
+    return t(n === 0 ? "left_0" : n === 1 ? "left_1" : "left_n", { n });
+  };
+  const putBack = (path) => h("button", { onclick: act(async () => { await api("POST", `${path}/restore`); toast(t("put_back_done")); await tick(); show(); }) }, t("put_back"));
+  return h("section", { "data-wide": "1" }, back, h("div", { class: "head" }, h("h1", {}, t("trash")), emptyTrash(pages.length + photos.length, show)),
+    follow(h("div", { class: "tiles thrown" },
+      pages.map((p) => h("div", {}, tile({ ...p, check: false }, wasAt(p) || t("q_unsorted"), left(p)), putBack(`versions/${p.id}`))),
+      photos.map((c) => h("div", {}, h("div", { class: "tile" }, h("i", { class: "blank" }), h("span", {}, t("no_page_found"), h("small", {}, left(c)))), putBack(`captures/${c.id}`)))), () => pages.map((p) => p.id)));
+}
+
 async function settings() {
   const s = await api("GET", "settings");
   const pick = (name) => h("select", { name }, [...new Set([s[name], ...s.models])].map((m) => h("option", { value: m, selected: m === s[name] }, m)));
@@ -1668,9 +2036,13 @@ async function settings() {
       field(t("address"), h("input", { name: "ollama_url", value: s.ollama_url, required: true, spellcheck: "false" })),
       field(t("model"), pick("code_model")),
       field(t("text_model"), pick("text_model"), t("text_model_help")),
+      h("h2", {}, t("comfy")), h("p", {}, t("comfy_help")),
+      h("p", { class: s.painter ? "good" : "muted" }, s.painter ? t("comfy_with", { name: s.painter }) : t(`e_${s.painter_problem}`)),
+      field(t("address"), h("input", { name: "comfy_url", value: s.comfy_url, required: true, spellcheck: "false" })),
       h("button", {}, t("save"))),
     h("div", { class: "stack" }, h("h2", {}, t("read_all")), h("p", {}, t("read_all_help")), readingNow(),
       h("button", { onclick: act(() => readAgain({})) }, t("read_all"))),
+    trashSettings(s),
     backups(),
     h("form", { class: "stack", onsubmit: savePassword }, h("h2", {}, t("security")), h("p", {}, t("lock_help")),
       h("button", { type: "button", onclick: act(async () => { await api("POST", "lock"); state.open = false; show(); }) }, t("lock_now")),
@@ -1694,7 +2066,6 @@ async function tick() {
   else drawNav();
   drawReading();
   refresh?.();
-  sendWaiting();
 }
 
 document.addEventListener("keydown", (e) => {
@@ -1707,9 +2078,8 @@ window.addEventListener("online", tick);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 setInterval(() => { if (!document.hidden) tick(); }, 3000);
 navigator.serviceWorker?.register("/sw.js");
-navigator.storage?.persist?.();
 
 theme();
 await loadState();
 await show();
-sendWaiting();
+if (state.open) sendStored().catch(console.error);

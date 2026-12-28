@@ -15,6 +15,7 @@ pub mod probe;
 pub mod digest;
 mod drawing;
 mod light;
+pub mod paint;
 mod sheet;
 pub mod error;
 pub mod flat;
