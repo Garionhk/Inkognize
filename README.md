@@ -6,15 +6,18 @@ sure. Everything is encrypted and stays on your own machines. The full plan is i
 
 ## Download
 
-| System | File |
-|---|---|
-| Windows 10 and 11 | [Inkognize.exe](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize.exe) |
-| Linux, 64-bit PC | [Inkognize-Linux.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Linux.tar.gz) |
-| Mac, Apple and Intel | [Inkognize-Mac.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Mac.tar.gz) |
+| System | Inkognize | [Cover program](#inkognize-covers), optional |
+|---|---|---|
+| Windows 10 and 11 | [Inkognize.exe](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize.exe) | [Inkognize-Covers.exe](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Covers.exe) |
+| Linux, 64-bit PC | [Inkognize-Linux.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Linux.tar.gz) | [Inkognize-Covers-Linux.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Covers-Linux.tar.gz) |
+| Mac, Apple and Intel | [Inkognize-Mac.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Mac.tar.gz) | [Inkognize-Covers-Mac.tar.gz](https://github.com/Garionhk/Inkognize/releases/latest/download/Inkognize-Covers-Mac.tar.gz) |
 
 The files are not signed, so Windows and macOS warn the first time. On Windows choose **More info →
 Run anyway**. On a Mac, try to open it once, then allow it in System Settings → Privacy & Security.
 [SHA256SUMS.txt](https://github.com/Garionhk/Inkognize/releases/latest/download/SHA256SUMS.txt) has the checksums.
+
+To update, close the app, copy its folder as a backup, then replace the program file. Once a newer
+version has opened the notes, older versions can no longer open them.
 
 ## Run it
 
