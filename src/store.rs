@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
+    book::{Bend, Cut},
     code::{MAX_NOTEBOOKS, NotebookCode},
     crypto::{Keys, hex, random, write_atomic},
     digest::Digest,
@@ -169,6 +170,48 @@ ALTER TABLE texts ADD COLUMN digest_after INTEGER NOT NULL DEFAULT 0;
 /// Version 5: the original can be a PDF, shared by the captures of its pages.
 const SCHEMA_5: &str = "ALTER TABLE captures ADD COLUMN sheet INTEGER;";
 
+/// Version 6: curved pages, and open books in one photo with a single sheet or the other way round. Books that nobody
+/// has filed yet are looked at again with the better method.
+const SCHEMA_6: &str = "
+ALTER TABLE page_versions ADD COLUMN bend TEXT;
+ALTER TABLE captures ADD COLUMN look_again INTEGER NOT NULL DEFAULT 0;
+UPDATE captures SET look_again = 1 WHERE spread
+    AND EXISTS (SELECT 1 FROM page_versions v WHERE v.capture = captures.id)
+    AND NOT EXISTS (SELECT 1 FROM page_versions v LEFT JOIN texts t ON t.version = v.id
+        WHERE v.capture = captures.id AND (v.state NOT IN ('pending','unsorted','review') OR t.by_user));
+UPDATE jobs SET state = 'queued', cleaned = 0, attempts = 0, run_after = 0
+    WHERE capture IN (SELECT id FROM captures WHERE look_again);
+";
+
+/// Version 7: every page in a notebook has a number. Pages without one go to the back, and a second page with the same
+/// number gets a letter: 12, 12a, 12b. Foreign keys are off while the table is replaced.
+const SCHEMA_7: &str = "
+CREATE TABLE pages_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    notebook INTEGER NOT NULL REFERENCES notebooks(id),
+    number INTEGER NOT NULL,
+    suffix TEXT NOT NULL DEFAULT '',
+    current INTEGER REFERENCES page_versions(id),
+    UNIQUE (notebook, number, suffix)
+);
+INSERT INTO pages_new (id, notebook, number, current)
+    SELECT id, notebook, coalesce(number,
+        (SELECT coalesce(max(number), 0) FROM pages o WHERE o.notebook = p.notebook)
+        + (SELECT count(*) FROM pages o WHERE o.notebook = p.notebook AND o.number IS NULL AND o.current <= p.current)), current
+    FROM pages p;
+DROP TABLE pages;
+ALTER TABLE pages_new RENAME TO pages;
+";
+
+/// Version 8: the cover the user has chosen, and its colors.
+const SCHEMA_8: &str = "
+ALTER TABLE notebooks ADD COLUMN style TEXT;
+UPDATE notebooks SET style = '{\"art\":\"own\"}' WHERE cover IS NOT NULL;
+";
+
+/// Pages in the order of their numbers: 12, 12a, 12b, 13.
+const BY_NUMBER: &str = "p.number, length(p.suffix), p.suffix";
+
 /// Texts that wait for their digest, as a condition on `texts t`.
 const NO_DIGEST: &str = "t.state = 'done' AND t.digest IS NULL AND t.text <> '' AND t.digest_tries < 6 AND t.digest_after <= unixepoch()";
 
@@ -203,6 +246,8 @@ pub struct Version {
     pub id: i64,
     pub side: String,
     pub quad: Quad,
+    /// The shape of a curved page.
+    pub bend: Option<Bend>,
     pub found: bool,
     pub cleaned: bool,
     pub look: PaperLook,
@@ -218,6 +263,28 @@ pub struct Notebook {
     pub look: PaperLook,
 }
 
+/// How a notebook looks in the app. What is missing is chosen by the app.
+#[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Style {
+    /// One of the pictures that come with the app, or `own`.
+    pub art: Option<String>,
+    /// Colors like `#1f4a32`.
+    pub title: Option<String>,
+    pub banner: Option<String>,
+}
+
+impl Style {
+    pub const ART: [&str; 7] = ["garden", "work", "ideas", "taipei", "recipes", "night", "own"];
+
+    pub fn valid(&self) -> bool {
+        let color = |c: &Option<String>| {
+            c.as_ref().is_none_or(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        self.art.as_ref().is_none_or(|a| Self::ART.contains(&&**a)) && color(&self.title) && color(&self.banner)
+    }
+}
+
 /// Which pages to search.
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
@@ -228,12 +295,18 @@ pub struct Filter {
     pub to: Option<i64>,
     /// Only pages with something to do.
     pub todos: bool,
+    /// The order without words to look for.
+    pub order: Order,
+    /// Oldest or lowest first.
+    pub ascending: bool,
 }
 
-impl Filter {
-    pub fn narrows(&self) -> bool {
-        self.todos || self.from.is_some() || self.to.is_some()
-    }
+#[derive(Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Order {
+    #[default]
+    Date,
+    Number,
 }
 
 /// A stored page, to compare others with.
@@ -248,6 +321,8 @@ pub struct Known {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
     Ask,
+    /// Add a letter: 12a.
+    KeepBoth,
     NewVersion,
 }
 
@@ -278,17 +353,21 @@ impl Vault {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA temp_store = MEMORY;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = OFF;",
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let steps = [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5];
+        let steps = [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8];
         let done = usize::try_from(version).ok().filter(|v| *v <= steps.len()).ok_or(Error::Bad("newer_data"))?;
         let tx = db.transaction()?;
         for step in &steps[done..] {
             tx.execute_batch(step)?;
         }
+        if done < steps.len() && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(Error::Internal("the notes could not be updated".into()));
+        }
         tx.pragma_update(None, "user_version", steps.len() as i64)?;
         tx.commit()?;
+        db.pragma_update(None, "foreign_keys", true)?;
         // Work that was cut off starts again.
         db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'", [])?;
         db.execute("UPDATE texts SET state = 'queued' WHERE state = 'running'", [])?;
@@ -460,6 +539,14 @@ impl Vault {
         if changed == 0 { Err(Error::NotFound) } else { Ok(()) }
     }
 
+    pub fn set_style(&self, id: NotebookId, style: &Style) -> Result<()> {
+        if !style.valid() {
+            return Err(Error::Bad("bad_request"));
+        }
+        let changed = self.db().execute("UPDATE notebooks SET style = ?2 WHERE id = ?1", params![id, serde_json::to_string(style)?])?;
+        if changed == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+
     pub fn set_cover(&self, id: NotebookId, jpeg: &[u8]) -> Result<()> {
         self.set_photo(id, "cover", jpeg, None)
     }
@@ -505,16 +592,18 @@ impl Vault {
     pub fn notebooks_json(&self) -> Result<Value> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, code, title, archived, cover IS NOT NULL, look IS NOT NULL,
+            "SELECT id, code, title, archived, cover, look IS NOT NULL, style,
                     (SELECT count(*) FROM pages WHERE notebook = n.id),
                     (SELECT max(v.created) FROM pages p JOIN page_versions v ON v.page = p.id WHERE p.notebook = n.id)
              FROM notebooks n ORDER BY archived, code",
         )?;
         let rows = stmt.query_map([], |r| {
+            let style = r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str::<Style>(&s).ok()).unwrap_or_default();
             Ok(json!({
+                "style": style,
                 "id": r.get::<_, i64>(0)?, "code": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?,
-                "archived": r.get::<_, bool>(3)?, "cover": r.get::<_, bool>(4)?, "paper": r.get::<_, bool>(5)?,
-                "pages": r.get::<_, i64>(6)?, "last": r.get::<_, Option<i64>>(7)?,
+                "archived": r.get::<_, bool>(3)?, "cover": r.get::<_, Option<String>>(4)?, "paper": r.get::<_, bool>(5)?,
+                "pages": r.get::<_, i64>(7)?, "last": r.get::<_, Option<i64>>(8)?,
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into())
@@ -523,18 +612,18 @@ impl Vault {
     pub fn notebook_pages_json(&self, id: NotebookId) -> Result<Value> {
         let db = self.db();
         db.query_row("SELECT 1 FROM notebooks WHERE id = ?1", [id], |_| Ok(()))?;
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT p.number, v.id, v.check_me, v.thumb IS NOT NULL,
-                    (SELECT count(*) FROM page_versions WHERE page = p.id)
+                    (SELECT count(*) FROM page_versions WHERE page = p.id), p.suffix
              FROM pages p JOIN page_versions v ON v.id = p.current
-             WHERE p.notebook = ?1 ORDER BY p.number IS NULL, p.number, v.id",
-        )?;
+             WHERE p.notebook = ?1 ORDER BY {BY_NUMBER}"
+        ))?;
         let mut numbers: Vec<u32> = Vec::new();
         let rows = stmt.query_map([id], |r| {
-            let number: Option<u32> = r.get(0)?;
-            numbers.extend(number);
+            let number: u32 = r.get(0)?;
+            numbers.push(number);
             Ok(json!({
-                "number": number, "version": r.get::<_, i64>(1)?, "check": r.get::<_, bool>(2)?,
+                "number": number, "suffix": r.get::<_, String>(5)?, "version": r.get::<_, i64>(1)?, "check": r.get::<_, bool>(2)?,
                 "thumb": r.get::<_, bool>(3)?, "versions": r.get::<_, i64>(4)?,
             }))
         })?;
@@ -549,11 +638,22 @@ impl Vault {
 
     /// Store a photo and queue it. Sending the same `client_id` again is harmless.
     pub fn add_capture(&self, client_id: &str, spread: bool, batch: Option<NotebookId>, mime: &'static str, bytes: &[u8]) -> Result<i64> {
-        self.add_captures(client_id, spread, batch, mime, bytes, None)
+        self.add_captures(client_id, spread, batch, mime, bytes, None, None)
     }
 
-    /// Add a photo, or every page of a PDF. Returns the first capture.
-    pub fn add_captures(&self, client_id: &str, spread: bool, batch: Option<NotebookId>, mime: &'static str, bytes: &[u8], sheets: Option<u32>) -> Result<i64> {
+    /// Add a photo, or every page of a PDF. Returns the first capture. `taken` is when the photo was made, which can be
+    /// long before it is sent: a phone keeps its photos while there is no connection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_captures(
+        &self,
+        client_id: &str,
+        spread: bool,
+        batch: Option<NotebookId>,
+        mime: &'static str,
+        bytes: &[u8],
+        sheets: Option<u32>,
+        taken: Option<i64>,
+    ) -> Result<i64> {
         let existing = |db: &Connection| {
             // The first page of a PDF may have been deleted.
             db.query_row(
@@ -572,8 +672,9 @@ impl Vault {
             for n in 1..=sheets.unwrap_or(1) {
                 let name = if n == 1 { client_id.to_owned() } else { format!("{client_id}/{n}") };
                 tx.execute(
-                    "INSERT INTO captures (client_id, spread, batch, original, sheet) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![name, spread, batch, files[0], sheets.map(|_| n)],
+                    "INSERT INTO captures (client_id, spread, batch, original, sheet, created)
+                     VALUES (?1, ?2, ?3, ?4, ?5, min(unixepoch(), coalesce(?6, unixepoch())))",
+                    params![name, spread, batch, files[0], sheets.map(|_| n), taken.filter(|t| *t > 0)],
                 )?;
                 let id = tx.last_insert_rowid();
                 first.get_or_insert(id);
@@ -823,10 +924,23 @@ impl Vault {
 
     /// Pages that fit, best first. Older versions of a page are left out.
     pub fn search_json(&self, query: &Query, filter: &Filter) -> Result<Value> {
-        const MOST: usize = 100;
+        // An open notebook shows all of its pages.
+        let most = if filter.notebook.is_some() { 5000 } else { 100 };
         let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT v.id, coalesce(t.text, ''), n.code, n.title, p.number, v.thumb IS NOT NULL, v.state, t.digest, v.created
+        // The best pages come first when there are words, then the newest.
+        let (by_number, direction) = if query.is_empty() {
+            (filter.order == Order::Number, if filter.ascending { "ASC" } else { "DESC" })
+        } else {
+            (false, "DESC")
+        };
+        let order = if by_number {
+            format!("n.code, p.number {direction}, length(p.suffix) {direction}, p.suffix {direction}")
+        } else {
+            format!("v.created {direction}, v.id {direction}")
+        };
+        let mut stmt = db.prepare(&format!(
+            "SELECT v.id, coalesce(t.text, ''), n.code, n.title, p.number, v.thumb IS NOT NULL, v.state, t.digest, v.created,
+                    p.suffix, v.check_me, (SELECT count(*) FROM page_versions WHERE page = p.id)
              FROM page_versions v
              LEFT JOIN texts t ON t.version = v.id
              LEFT JOIN pages p ON p.id = v.page
@@ -834,8 +948,8 @@ impl Vault {
              WHERE v.state <> 'discarded' AND (p.id IS NULL OR p.current = v.id) AND (?1 IS NULL OR n.id = ?1)
                AND (?2 IS NULL OR v.created >= ?2) AND (?3 IS NULL OR v.created < ?3)
                AND (NOT ?4 OR json_array_length(t.digest, '$.todos') > 0)
-             ORDER BY v.id DESC",
-        )?;
+             ORDER BY {order}"
+        ))?;
         let mut rows = stmt.query(params![filter.notebook, filter.from, filter.to, filter.todos])?;
         let mut found = Vec::new();
         while let Some(r) = rows.next()? {
@@ -844,8 +958,9 @@ impl Vault {
             let title: Option<String> = r.get(3)?;
             let number: Option<i64> = r.get(4)?;
             let mut label = code.clone().unwrap_or_default();
+            let suffix: Option<String> = r.get(9)?;
             if let Some(number) = number {
-                label += &format!("-{number}");
+                label += &format!("-{number}{}", suffix.as_deref().unwrap_or_default());
             }
             let digest: Digest = from_json(r.get(7)?)?.unwrap_or_default();
             label += &format!(" {} {}", title.as_deref().unwrap_or_default(), digest.words());
@@ -853,17 +968,29 @@ impl Vault {
             // Pages that only fit by their notebook's name come last.
             let in_text = parts.iter().any(|p| p.1);
             found.push(((in_text, fit), json!({
-                "id": r.get::<_, i64>(0)?, "code": code, "title": title, "number": number,
-                "ready": r.get::<_, bool>(5)?, "state": r.get::<_, String>(6)?, "check": false,
+                "id": r.get::<_, i64>(0)?, "code": code, "title": title, "number": number, "suffix": suffix,
+                "ready": r.get::<_, bool>(5)?, "state": r.get::<_, String>(6)?, "check": r.get::<_, bool>(10)?, "versions": r.get::<_, i64>(11)?,
                 "near": fit == Fit::Near, "parts": parts,
-                "about": digest.title, "todos": digest.todos, "created": r.get::<_, i64>(8)?,
+                "about": digest.title, "summary": digest.summary, "todos": digest.todos, "created": r.get::<_, i64>(8)?,
             })));
         }
-        found.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank)); // Keeps newest first.
+        found.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank)); // Keeps the order of equal ones.
         let total = found.len();
-        let pages: Vec<Value> = found.into_iter().take(MOST).map(|(_, page)| page).collect();
+        let pages: Vec<Value> = found.into_iter().take(most).map(|(_, page)| page).collect();
         let unread: i64 = db.query_row("SELECT count(*) FROM texts WHERE state IN ('queued','running')", [], |r| r.get(0))?;
         Ok(json!({ "pages": pages, "total": total, "unread": unread }))
+    }
+
+    /// When the pages in a span of time were photographed, to mark days in a calendar.
+    pub fn times(&self, notebook: Option<NotebookId>, from: i64, to: i64) -> Result<Vec<i64>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT v.created FROM page_versions v LEFT JOIN pages p ON p.id = v.page
+             WHERE v.state <> 'discarded' AND (p.id IS NULL OR p.current = v.id) AND (?1 IS NULL OR p.notebook = ?1)
+               AND v.created >= ?2 AND v.created < ?3 ORDER BY v.created",
+        )?;
+        let rows = stmt.query_map(params![notebook, from, to], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Whether something could be worked on right now.
@@ -937,7 +1064,7 @@ impl Vault {
     pub fn versions(&self, capture: i64) -> Result<Vec<Version>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT v.id, v.side, v.quad, v.found, v.color IS NOT NULL, v.look, v.code_read, v.state, p.notebook, p.number
+            "SELECT v.id, v.side, v.quad, v.found, v.color IS NOT NULL, v.look, v.code_read, v.state, p.notebook, p.number, v.bend
              FROM page_versions v LEFT JOIN pages p ON p.id = v.page WHERE v.capture = ?1 ORDER BY v.id",
         )?;
         let mut rows = stmt.query([capture])?;
@@ -954,21 +1081,56 @@ impl Vault {
                 state: r.get(7)?,
                 notebook: r.get(8)?,
                 number: r.get(9)?,
+                bend: from_json(r.get(10)?)?,
             });
         }
         Ok(out)
     }
 
-    pub fn add_versions(&self, capture: i64, found: bool, whole: Whole, sides: &[(&str, Quad)]) -> Result<()> {
-        self.atomic(|tx| {
-            for (side, quad) in sides {
-                tx.execute(
-                    "INSERT INTO page_versions (capture, side, quad, found, whole) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![capture, side, serde_json::to_string(quad)?, found, whole.key()],
-                )?;
+    /// Set the pages of a photo. Known ones are kept with their place in a
+    /// notebook, `keep` before others. Ones too many are hidden, not deleted.
+    pub fn set_pages(&self, capture: i64, keep: Option<i64>, found: bool, whole: Whole, pages: &[(&str, Cut)]) -> Result<()> {
+        let mut known: Vec<(i64, String, bool)> = {
+            let db = self.db();
+            let mut stmt = db.prepare("SELECT id, side, state = 'discarded' FROM page_versions WHERE capture = ?1 ORDER BY id")?;
+            stmt.query_map([capture], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut take = |fits: &dyn Fn(&(i64, String, bool)) -> bool| known.iter().position(fits).map(|i| known.remove(i).0);
+        // The same side, else the one the user looks at, else any.
+        let mut ids: Vec<Option<i64>> = pages.iter().map(|(side, _)| take(&|v| v.1 == *side && !(v.2 && pages.len() == 1))).collect();
+        for id in ids.iter_mut().filter(|id| id.is_none()) {
+            *id = take(&|v| Some(v.0) == keep).or_else(|| take(&|v| !v.2)).or_else(|| take(&|_| true));
+        }
+        let old = self.atomic(|tx| {
+            let mut old = Vec::new();
+            for ((side, cut), id) in pages.iter().zip(&ids) {
+                match id {
+                    Some(id) => old.extend(recut(tx, *id, side, cut, whole)?),
+                    None => {
+                        tx.execute(
+                            "INSERT INTO page_versions (capture, side, quad, bend, found, whole, created)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT created FROM captures WHERE id = ?1))",
+                            params![capture, side, serde_json::to_string(&cut.quad)?, bend_json(cut)?, found, whole.key()],
+                        )?;
+                    }
+                }
             }
-            Ok(())
-        })
+            tx.execute("UPDATE page_versions SET found = ?2 WHERE capture = ?1 AND state <> 'discarded'", params![capture, found])?;
+            tx.execute("UPDATE captures SET spread = ?2, look_again = 0 WHERE id = ?1", params![capture, pages.len() == 2])?;
+            Ok(old)
+        })?;
+        self.drop_files(&old);
+        for (id, _, hidden) in known {
+            if !hidden {
+                self.discard(id, &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a book was split by an older version of the app. Tells it once.
+    pub fn look_again(&self, capture: i64) -> Result<bool> {
+        Ok(self.db().execute("UPDATE captures SET look_again = 0 WHERE id = ?1 AND look_again", [capture])? == 1)
     }
 
     /// Store cleaned images, unless the corners were changed meanwhile.
@@ -1039,20 +1201,20 @@ impl Vault {
     /// Pages to export: a notebook in page order, or chosen ones in the same order.
     pub fn export_pages(&self, notebook: Option<NotebookId>, chosen: &[i64]) -> Result<Vec<Page>> {
         let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT v.id, n.code, n.title, p.number, coalesce(t.text, ''), t.digest
+        let mut stmt = db.prepare(&format!(
+            "SELECT v.id, n.code, n.title, p.number || p.suffix, coalesce(t.text, ''), t.digest
              FROM page_versions v LEFT JOIN texts t ON t.version = v.id
              LEFT JOIN pages p ON p.id = v.page LEFT JOIN notebooks n ON n.id = p.notebook
              WHERE v.color IS NOT NULL AND v.state <> 'discarded'
                AND (n.id = ?1 AND p.current = v.id OR v.id IN (SELECT value FROM json_each(?2)))
-             ORDER BY n.code, p.number IS NULL, p.number, v.id",
-        )?;
+             ORDER BY n.code, {BY_NUMBER}, v.id"
+        ))?;
         let mut rows = stmt.query(params![notebook, serde_json::to_string(chosen)?])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let code: Option<String> = r.get(1)?;
             let title: Option<String> = r.get(2)?;
-            let number: Option<i64> = r.get(3)?;
+            let number: Option<String> = r.get(3)?;
             let code = code.unwrap_or_default();
             out.push(Page {
                 version: r.get(0)?,
@@ -1103,12 +1265,12 @@ impl Vault {
         })
     }
 
-    pub fn has_page(&self, notebook: NotebookId, number: u32) -> Result<bool> {
-        Ok(self.db().query_row(
-            "SELECT EXISTS (SELECT 1 FROM pages WHERE notebook = ?1 AND number = ?2)",
-            params![notebook, number],
-            |r| r.get(0),
-        )?)
+    /// The current photo of the page with this number, if there is one.
+    pub fn page_there(&self, notebook: NotebookId, number: u32) -> Result<Option<i64>> {
+        Ok(self
+            .db()
+            .query_row("SELECT current FROM pages WHERE notebook = ?1 AND number = ?2 AND suffix = ''", params![notebook, number], |r| r.get(0))
+            .optional()?)
     }
 
     /// Give a page back to the app, if the user hasn't touched it.
@@ -1153,29 +1315,25 @@ impl Vault {
         Ok(())
     }
 
-    /// New corners: clean again, and read the code again if the page isn't filed.
+    /// New corners from the user: clean again, and read the code again if the
+    /// page isn't filed. A curved page keeps its shape.
     pub fn set_corners(&self, id: i64, quad: &Quad, whole: Whole) -> Result<()> {
-        if !quad.is_sane() {
-            return Err(Error::Bad("bad_corners"));
-        }
-        let old = self.atomic(|tx| {
-            let old = image_files(tx, id)?;
-            tx.execute(
-                "UPDATE page_versions SET quad = ?2, found = 1, whole = ?3, areas = NULL, color = NULL, contrast = NULL, thumb = NULL,
-                        code_read = iif(state = 'filed', code_read, NULL),
-                        question = iif(state = 'filed', question, NULL),
-                        state = iif(state = 'filed', state, 'pending') WHERE id = ?1",
-                params![id, serde_json::to_string(quad)?, whole.key()],
-            )?;
-            tx.execute(
-                "UPDATE jobs SET state = 'queued', cleaned = 0, run_after = 0, attempts = 0
-                 WHERE capture = (SELECT capture FROM page_versions WHERE id = ?1)",
-                [id],
-            )?;
-            Ok(old)
-        })?;
+        let (side, old, bend): (String, String, Option<String>) =
+            self.db().query_row("SELECT side, quad, bend FROM page_versions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let old: Quad = serde_json::from_str(&old)?;
+        let bend = from_json::<Bend>(bend)?.map(|b| b.moved(&old, quad));
+        self.set_cut(id, &side, &Cut { quad: *quad, bend }, whole)
+    }
+
+    /// Where a page is in its photo.
+    pub fn set_cut(&self, id: i64, side: &str, cut: &Cut, whole: Whole) -> Result<()> {
+        let old = self.atomic(|tx| recut(tx, id, side, cut, whole))?;
         self.drop_files(&old);
         Ok(())
+    }
+
+    pub fn capture_of(&self, id: i64) -> Result<i64> {
+        Ok(self.db().query_row("SELECT capture FROM page_versions WHERE id = ?1", [id], |r| r.get(0))?)
     }
 
     pub fn version_file(&self, id: i64, kind: &str) -> Result<String> {
@@ -1203,7 +1361,7 @@ impl Vault {
         let db = self.db();
         let mut stmt = db.prepare(&format!(
             "SELECT v.id, v.state, v.side, v.check_me, v.question, v.thumb IS NOT NULL, v.created, n.id, n.code, n.title,
-                    p.number, d.reasons, d.by_user, p.current = v.id, v.quad, v.code_read, v.whole
+                    p.number, d.reasons, d.by_user, p.current = v.id, v.quad, v.code_read, v.whole, p.suffix
              FROM page_versions v
              LEFT JOIN pages p ON p.id = v.page
              LEFT JOIN notebooks n ON n.id = p.notebook
@@ -1220,7 +1378,7 @@ impl Vault {
                 "check": r.get::<_, bool>(3)?, "question": parsed(r, 4)?, "ready": r.get::<_, bool>(5)?,
                 "created": r.get::<_, i64>(6)?, "notebook": r.get::<_, Option<i64>>(7)?,
                 "code": r.get::<_, Option<String>>(8)?, "title": r.get::<_, Option<String>>(9)?,
-                "number": r.get::<_, Option<i64>>(10)?, "reasons": parsed(r, 11)?,
+                "number": r.get::<_, Option<i64>>(10)?, "suffix": r.get::<_, Option<String>>(17)?, "reasons": parsed(r, 11)?,
                 "by_user": r.get::<_, Option<bool>>(12)?, "current": r.get::<_, Option<bool>>(13)?,
                 "quad": parsed(r, 14)?, "read": parsed(r, 15)?,
                 "whole": r.get::<_, Option<String>>(16)?,
@@ -1246,6 +1404,8 @@ impl Vault {
             "SELECT id, created FROM page_versions WHERE page = (SELECT page FROM page_versions WHERE id = ?1) ORDER BY id DESC",
         )?;
         let all = stmt.query_map([id], |r| Ok(json!({ "id": r.get::<_, i64>(0)?, "created": r.get::<_, i64>(1)? })))?;
+        let bend: Option<String> = db.query_row("SELECT bend FROM page_versions WHERE id = ?1", [id], |r| r.get(0))?;
+        version["curve"] = json!(from_json::<Bend>(bend)?.map(|b| b.outline()));
         version["versions"] = all.collect::<rusqlite::Result<Vec<_>>>()?.into();
         version["text"] = db
             .query_row("SELECT state, text, by_user, error, digest, digest_by_user FROM texts WHERE version = ?1", [id], |r| {
@@ -1263,7 +1423,7 @@ impl Vault {
 
     // ---- filing ----
 
-    /// Put a version in a notebook. The app itself (`by_user` false) only touches
+    /// Put a version in a notebook, at the back if it has no number. The app itself (`by_user` false) only touches
     /// pages that are still pending, so it never overrides the user.
     #[allow(clippy::too_many_arguments)]
     pub fn file(&self, id: i64, notebook: NotebookId, number: Option<u32>, taken: Taken, by_user: bool, check: bool, reasons: &[Reason]) -> Result<Filed> {
@@ -1275,7 +1435,7 @@ impl Vault {
             let there: Option<(i64, i64)> = match number {
                 Some(number) => tx
                     .query_row(
-                        "SELECT id, current FROM pages WHERE notebook = ?1 AND number = ?2
+                        "SELECT id, current FROM pages WHERE notebook = ?1 AND number = ?2 AND suffix = ''
                            AND EXISTS (SELECT 1 FROM page_versions WHERE page = pages.id AND id <> ?3)",
                         params![notebook, number, id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1288,9 +1448,14 @@ impl Vault {
             }
             detach(tx, id)?;
             let page = match there {
-                Some((page, _)) => page,
-                None => {
-                    tx.execute("INSERT INTO pages (notebook, number) VALUES (?1, ?2)", params![notebook, number])?;
+                Some((page, _)) if taken == Taken::NewVersion => page,
+                _ => {
+                    let number = match number {
+                        Some(number) => number,
+                        None => tx.query_row("SELECT coalesce(max(number), 0) + 1 FROM pages WHERE notebook = ?1", [notebook], |r| r.get(0))?,
+                    };
+                    let suffix = free_suffix(tx, notebook, number)?;
+                    tx.execute("INSERT INTO pages (notebook, number, suffix) VALUES (?1, ?2, ?3)", params![notebook, number, suffix])?;
                     tx.last_insert_rowid()
                 }
             };
@@ -1428,6 +1593,31 @@ fn next_code(db: &Connection) -> Result<NotebookCode> {
         .ok_or(Error::Bad("no_codes_left"))
 }
 
+fn bend_json(cut: &Cut) -> Result<Option<String>> {
+    Ok(cut.bend.as_ref().map(serde_json::to_string).transpose()?)
+}
+
+/// Cut a page out of its photo anew. Returns the files that are outdated.
+fn recut(tx: &Transaction, id: i64, side: &str, cut: &Cut, whole: Whole) -> Result<Vec<String>> {
+    if !cut.quad.is_sane() {
+        return Err(Error::Bad("bad_corners"));
+    }
+    let old = image_files(tx, id)?;
+    tx.execute(
+        "UPDATE page_versions SET side = ?2, quad = ?3, bend = ?4, found = 1, whole = ?5, areas = NULL, color = NULL, contrast = NULL,
+                thumb = NULL, code_read = iif(state = 'filed', code_read, NULL),
+                question = iif(state = 'filed', question, NULL),
+                state = iif(state = 'filed', state, 'pending') WHERE id = ?1",
+        params![id, side, serde_json::to_string(&cut.quad)?, bend_json(cut)?, whole.key()],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET state = 'queued', cleaned = 0, run_after = 0, attempts = 0
+         WHERE capture = (SELECT capture FROM page_versions WHERE id = ?1)",
+        [id],
+    )?;
+    Ok(old)
+}
+
 fn image_files(tx: &Transaction, id: i64) -> Result<Vec<String>> {
     let files: [Option<String>; 3] = tx.query_row(
         "SELECT color, contrast, thumb FROM page_versions WHERE id = ?1",
@@ -1448,6 +1638,21 @@ fn remove_capture(tx: &Transaction, capture: i64) -> Result<Vec<String>> {
     tx.execute("DELETE FROM captures WHERE id = ?1", [capture])?;
     let shared: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM captures WHERE original = ?1)", [&original], |r| r.get(0))?;
     Ok(if shared { Vec::new() } else { vec![original] })
+}
+
+/// The first of "", "a" to "z", "aa" and so on that no page with this number has.
+fn free_suffix(tx: &Transaction, notebook: NotebookId, number: u32) -> Result<String> {
+    let mut stmt = tx.prepare("SELECT suffix FROM pages WHERE notebook = ?1 AND number = ?2")?;
+    let used = stmt.query_map(params![notebook, number], |r| r.get(0))?.collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+    let suffix = |mut n: u32| {
+        let mut letters = Vec::new();
+        while n > 0 {
+            letters.insert(0, char::from(b'a' + ((n - 1) % 26) as u8));
+            n = (n - 1) / 26;
+        }
+        letters.into_iter().collect::<String>()
+    };
+    Ok((0..).map(suffix).find(|s| !used.contains(s)).expect("there is always another one"))
 }
 
 /// Take a version out of its page. An older version becomes current again,
@@ -1478,4 +1683,33 @@ fn from_json<T: serde::de::DeserializeOwned>(text: Option<String>) -> Result<Opt
 
 pub fn by_id(notebooks: Vec<Notebook>) -> BTreeMap<NotebookId, Notebook> {
     notebooks.into_iter().map(|n| (n.id, n)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_without_a_number_get_one_in_old_notes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        for step in [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO notebooks (id, code, title) VALUES (1, 'A01', ''), (2, 'A02', '');
+             INSERT INTO files VALUES ('f', 'image/png', 1);
+             INSERT INTO captures (id, client_id, spread, original) VALUES (1, 'c', 0, 'f');
+             INSERT INTO pages (id, notebook, number, current) VALUES (1, 1, 4, 1), (2, 1, NULL, 2), (3, 1, NULL, 3), (4, 2, NULL, 4);
+             INSERT INTO page_versions (id, capture, side, quad, found, page) VALUES (1,1,'single','[]',1,1), (2,1,'single','[]',1,2), (3,1,'single','[]',1,3), (4,1,'single','[]',1,4);",
+        )
+        .unwrap();
+        db.execute_batch(SCHEMA_7).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        assert!(!db.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+        let mut stmt = db.prepare("SELECT p.id, p.number FROM page_versions v JOIN pages p ON p.id = v.page ORDER BY v.id").unwrap();
+        let rows: Vec<(i64, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows, [(1, 4), (2, 5), (3, 6), (4, 1)]);
+        db.execute("DELETE FROM pages WHERE id = 1", []).unwrap_err();
+    }
 }

@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod book;
 pub mod cipher;
 pub mod code;
 pub mod config;
@@ -12,7 +13,11 @@ pub mod lines;
 pub mod pdf;
 pub mod probe;
 pub mod digest;
+mod drawing;
+mod light;
+mod sheet;
 pub mod error;
+pub mod flat;
 pub mod search;
 pub mod start;
 pub mod store;

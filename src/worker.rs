@@ -8,6 +8,7 @@ use image::RgbImage;
 use serde_json::json;
 
 use crate::{
+    book::Cut,
     decide::{self, Action, CodeRead, Evidence, NotebookId, reason, reason_with},
     digest::Digest,
     error::{Error, Result},
@@ -15,7 +16,7 @@ use crate::{
     pdf,
     reader::{Ollama, ReadError},
     search::words,
-    store::{Capture, Filed, JobError, Known, Rendered, Stage, Taken, Vault, Version, by_id},
+    store::{Capture, JobError, Known, Rendered, Stage, Taken, Vault, Version, by_id},
 };
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:11434";
@@ -186,24 +187,56 @@ fn outline(photo: &RgbImage, sheet: Option<u32>) -> (Option<Quad>, Whole) {
     (found, Whole::of(found.as_ref()))
 }
 
+struct Pages {
+    found: bool,
+    whole: Whole,
+    /// Each with its side.
+    cuts: Vec<(&'static str, Cut)>,
+}
+
+/// What is in a photo.
+enum Content {
+    OnePage,
+    Book,
+    /// Taken as a book, but it may be a single sheet.
+    MaybeBook,
+}
+
+fn find_pages(photo: &RgbImage, sheet: Option<u32>, content: Content) -> Pages {
+    let (outline, whole) = outline(photo, sheet);
+    let found = outline.is_some();
+    let quad = outline.unwrap_or(Quad::FULL);
+    let two = |[left, right]: [Cut; 2]| vec![("left", left), ("right", right)];
+    if !matches!(content, Content::OnePage)
+        && let Some((cuts, seen)) = imaging::find_spread(photo, outline.as_ref())
+    {
+        return Pages { found: found || seen.is_some(), whole: seen.unwrap_or(whole), cuts: two(cuts) };
+    }
+    let cuts = match content {
+        Content::Book => two(imaging::split_spread(photo, &quad).map(Cut::from)),
+        _ => vec![("single", quad.into())],
+    };
+    Pages { found, whole, cuts }
+}
+
+/// The app split this book itself: both pages still meet in the fold.
+fn untouched(versions: &[Version]) -> bool {
+    let quad = |side: &str| versions.iter().find(|v| v.side == side && v.state != "discarded").map(|v| v.quad.0);
+    matches!((quad("left"), quad("right")), (Some(l), Some(r)) if l[1] == r[0] && l[2] == r[3])
+}
+
 /// Find the pages in a photo and clean them. Needs no AI.
 pub fn clean(vault: &Vault, capture: &Capture) -> JobResult {
     let photo = load_photo(vault, capture)?;
     let mut versions = vault.versions(capture.id)?;
-    if versions.is_empty() {
-        let (found, whole) = outline(&photo, capture.sheet);
-        let quad = found.unwrap_or(Quad::FULL);
-        let sides = if capture.spread {
-            let [left, right] = imaging::split_spread(&photo, &quad);
-            vec![("left", left), ("right", right)]
-        } else {
-            vec![("single", quad)]
-        };
-        vault.add_versions(capture.id, found.is_some(), whole, &sides)?;
+    if versions.is_empty() || vault.look_again(capture.id)? && untouched(&versions) {
+        let content = if capture.spread { Content::MaybeBook } else { Content::OnePage };
+        let pages = find_pages(&photo, capture.sheet, content);
+        vault.set_pages(capture.id, None, pages.found, pages.whole, &pages.cuts)?;
         versions = vault.versions(capture.id)?;
     }
     for v in versions.iter().filter(|v| !v.cleaned) {
-        let page = imaging::page(&photo, &v.quad);
+        let page = imaging::page(&photo, &v.quad, v.bend.as_ref());
         let cleaned = imaging::clean(&page);
         let images = Rendered {
             thumb: &imaging::thumbnail(&cleaned.color, 420),
@@ -218,21 +251,32 @@ pub fn clean(vault: &Vault, capture: &Capture) -> JobResult {
 
 /// Find the edges of a page again. Returns false when they aren't visible.
 pub fn find_edges(vault: &Vault, id: i64) -> Result<bool> {
-    let sheet = vault.sheet(id)?;
-    let photo = picture(vault, &vault.version_file(id, "original")?, sheet)?;
-    let quad = match outline(&photo, sheet) {
-        (Some(quad), _) => quad,
-        (None, Whole::Yes) => Quad::FULL,
-        _ => return Ok(false),
-    };
-    let part = match &*vault.side(id)? {
-        "left" => imaging::split_spread(&photo, &quad)[0],
-        "right" => imaging::split_spread(&photo, &quad)[1],
-        _ => quad,
-    };
-    let whole = if quad == Quad::FULL { Whole::Yes } else { Whole::of(Some(&quad)) };
-    vault.set_corners(id, &part, whole)?;
+    let side = vault.side(id)?;
+    let (photo, sheet) = original(vault, id)?;
+    let pages = find_pages(&photo, sheet, if side == "single" { Content::OnePage } else { Content::Book });
+    if !pages.found && pages.whole != Whole::Yes {
+        return Ok(false);
+    }
+    let capture = vault.capture_of(id)?;
+    if side != "single" && untouched(&vault.versions(capture)?) {
+        // The other page shares the fold.
+        vault.set_pages(capture, Some(id), pages.found, pages.whole, &pages.cuts)?;
+    } else if let Some((_, cut)) = pages.cuts.iter().find(|c| c.0 == side) {
+        vault.set_cut(id, &side, cut, pages.whole)?;
+    }
     Ok(true)
+}
+
+/// The user says whether a photo shows an open book or one page.
+pub fn set_book(vault: &Vault, id: i64, book: bool) -> Result<()> {
+    let (photo, sheet) = original(vault, id)?;
+    let pages = find_pages(&photo, sheet, if book { Content::Book } else { Content::OnePage });
+    vault.set_pages(vault.capture_of(id)?, Some(id), pages.found, pages.whole, &pages.cuts)
+}
+
+fn original(vault: &Vault, id: i64) -> Result<(RgbImage, Option<u32>)> {
+    let sheet = vault.sheet(id)?;
+    Ok((picture(vault, &vault.version_file(id, "original")?, sheet)?, sheet))
 }
 
 /// Read the codes of pages that aren't filed yet, then file them.
@@ -248,7 +292,7 @@ pub fn read_and_file(vault: &Vault, capture: &Capture, read_code: ReadCode) -> J
                 _ => &[Corner::Left, Corner::Right],
             };
             // The untrimmed page, so the code can't have been cut off.
-            let read = read_code(&imaging::page(&photo, &v.quad), corners).map_err(later)?;
+            let read = read_code(&imaging::page(&photo, &v.quad, v.bend.as_ref()), corners).map_err(later)?;
             vault.ollama_answered()?;
             vault.set_read(v.id, &v.quad, &read)?;
             v.read = Some(read);
@@ -309,26 +353,24 @@ fn file_all(vault: &Vault, capture: &Capture, versions: &[Version], topics: Opti
         match decision.action {
             Action::File { notebook, check } => {
                 // The other page of the spread also tells the number.
+                let mut number = number;
                 if number.is_none()
                     && read.codes.is_empty()
                     && facing == Some(notebook)
                     && let Some(n) = beside(versions, i)
-                    && !vault.has_page(notebook, n)?
                 {
                     reasons.push(reason_with("facing_number", n));
-                    vault.file(v.id, notebook, Some(n), Taken::Ask, false, check, &reasons)?;
-                    continue;
+                    number = Some(n);
                 }
-                let filed = vault.file(v.id, notebook, number, Taken::Ask, false, check, &reasons)?;
-                if let Filed::Taken { version } = filed {
-                    let alike = alike(vault, v.id, version)?;
-                    reasons.push(reason_with("number_taken", number.unwrap_or_default()));
-                    let question = json!({
-                        "kind": "taken", "candidates": [notebook], "number": number,
-                        "existing": version, "alike": alike,
-                    });
-                    vault.ask(v.id, &question, &reasons)?;
+                match number {
+                    None => reasons.push(reason("at_back")),
+                    Some(n) => {
+                        if let Some(there) = vault.page_there(notebook, n)? {
+                            reasons.push(reason_with(if alike(vault, v.id, there)? { "letter_alike" } else { "letter" }, n));
+                        }
+                    }
                 }
+                vault.file(v.id, notebook, number, Taken::KeepBoth, false, check, &reasons)?;
             }
             Action::Ask { candidates } => {
                 vault.ask(v.id, &json!({ "kind": "which", "candidates": candidates, "number": number }), &reasons)?;

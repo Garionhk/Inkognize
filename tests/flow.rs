@@ -15,9 +15,9 @@ use inkognize::{
     imaging::{self, Quad, Whole},
     pdf,
     reader::ReadError,
-    store::{Again, Capture, Filter, Filed, JobError, Stage, Taken, Vault},
+    store::{Again, Capture, Filter, Filed, JobError, Order, Stage, Taken, Vault},
     search::Query,
-    worker::{clean, read_and_file, recheck, work_digest, work_text},
+    worker::{clean, find_edges, read_and_file, set_book, recheck, work_digest, work_text},
 };
 
 struct Folder(PathBuf);
@@ -46,9 +46,14 @@ fn photo(seed: u32) -> Vec<u8> {
     paper(seed, 600)
 }
 
-/// An open book: wider than tall.
+/// An open book: wider than tall, with a shadow in its fold.
 fn open_book(seed: u32) -> Vec<u8> {
-    paper(seed, 1100)
+    let mut image = image::load_from_memory(&paper(seed, 1100)).unwrap().into_rgb8();
+    for (x, _, pixel) in image.enumerate_pixels_mut() {
+        let dark = 1.0 - 0.35 * (-(x as f32 - 550.0).abs() / 25.0).exp();
+        pixel.0 = pixel.0.map(|c| (f32::from(c) * dark) as u8);
+    }
+    imaging::jpeg(&DynamicImage::ImageRgb8(image), 95)
 }
 
 fn paper(seed: u32, width: u32) -> Vec<u8> {
@@ -156,11 +161,16 @@ fn a_taken_page_number_is_never_overwritten() {
     let same = vault.versions(snap(&vault, "2", &photo(1), None, &[read(&["A01-5"])])).unwrap()[0].id;
     let different = vault.versions(snap(&vault, "3", &photo(9), None, &[read(&["A01-5"])])).unwrap()[0].id;
 
-    let question = |id| vault.version_json(id).unwrap()["question"].clone();
-    assert_eq!(question(same)["kind"], "taken");
-    assert_eq!(question(same)["existing"], first);
-    assert_eq!(question(same)["alike"], true);
-    assert_eq!(question(different)["alike"], false);
+    // Both are kept, with a letter behind the number.
+    let place = |id| {
+        let v = vault.version_json(id).unwrap();
+        (v["state"].as_str().unwrap().to_owned(), format!("{}{}", v["number"], v["suffix"].as_str().unwrap()), v["reasons"].to_string())
+    };
+    assert_eq!((place(first).1, place(same).1, place(different).1), ("5".into(), "5a".into(), "5b".into()));
+    assert!(place(same).2.contains("letter_alike") && !place(different).2.contains("letter_alike"));
+    let shown = vault.notebook_pages_json(a).unwrap();
+    assert_eq!((shown["pages"].as_array().unwrap().len(), shown["missing"].as_array().unwrap().len()), (3, 0));
+    vault.unsort(different, true, &[reason("you")]).unwrap();
 
     // Without saying so, the user can't overwrite it either.
     let you = [reason("you")];
@@ -505,10 +515,42 @@ fn the_facing_page_gives_the_number() {
     let capture = snap(&vault, "s", &open_book(1), None, &[read(&[]), read(&["A01-13"])]);
     let pages: Vec<_> = vault.versions(capture).unwrap().iter().map(|v| (v.notebook, v.number)).collect();
     assert_eq!(pages, [(Some(a), Some(12)), (Some(a), Some(13))]);
-    // Page 12 is there already: keep the page, without a number.
+    // Page 12 is there already: keep both.
     let capture = snap(&vault, "t", &open_book(2), None, &[read(&["A01-11"]), read(&[])]);
     let pages: Vec<_> = vault.versions(capture).unwrap().iter().map(|v| (v.notebook, v.number)).collect();
-    assert_eq!(pages, [(Some(a), Some(11)), (Some(a), None)]);
+    assert_eq!(pages, [(Some(a), Some(11)), (Some(a), Some(12))]);
+    let last = vault.versions(capture).unwrap()[1].id;
+    assert_eq!(vault.version_json(last).unwrap()["suffix"], "a");
+}
+
+#[test]
+fn pages_without_a_number_go_to_the_back() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let a = vault.add_notebook("", None).unwrap();
+    let you = [reason("you")];
+    let mut ids = Vec::new();
+    for (i, codes) in [&["A01-7"][..], &["A01"], &["A01"], &["A01-3"], &["A01-8"]].iter().enumerate() {
+        ids.push(vault.versions(snap(&vault, &i.to_string(), &photo(i as u32 + 1), None, &[read(codes)])).unwrap()[0].id);
+    }
+    let search = |order, ascending| -> Vec<String> {
+        let filter = Filter { notebook: Some(a), order, ascending, ..Default::default() };
+        let found = vault.search_json(&Query::new(""), &filter).unwrap();
+        found["pages"].as_array().unwrap().iter().map(|p| format!("{}{}", p["number"], p["suffix"].as_str().unwrap())).collect()
+    };
+    assert_eq!(search(Order::Number, true), ["3", "7", "8", "8a", "9"]);
+    assert_eq!(search(Order::Number, false), ["9", "8a", "8", "7", "3"]);
+    assert_eq!(search(Order::Date, true), ["7", "8", "9", "3", "8a"]);
+
+    // A free number is used again, and so is a letter.
+    vault.unsort(ids[1], true, &you).unwrap();
+    vault.file(ids[1], a, Some(8), Taken::KeepBoth, true, false, &you).unwrap();
+    assert_eq!(search(Order::Number, true), ["3", "7", "8", "8a", "9"]);
+    vault.file(ids[1], a, None, Taken::Ask, true, false, &you).unwrap();
+    assert_eq!(search(Order::Number, true), ["3", "7", "8a", "9", "10"]);
+    // Joined with another page, it is a newer photo of it.
+    vault.file(ids[1], a, Some(7), Taken::NewVersion, true, false, &you).unwrap();
+    assert_eq!(search(Order::Number, true), ["3", "7", "8a", "9"]);
 }
 
 #[test]
@@ -557,9 +599,9 @@ fn every_page_of_a_pdf_becomes_a_page() {
     assert_eq!(imaging::mime(&bytes), Some("application/pdf"));
     let sheets = pdf::count(bytes.clone()).unwrap();
     assert_eq!(sheets, 2);
-    let first = vault.add_captures("pdf", false, None, "application/pdf", &bytes, Some(sheets)).unwrap();
+    let first = vault.add_captures("pdf", false, None, "application/pdf", &bytes, Some(sheets), None).unwrap();
     // Sent again after a lost answer.
-    assert_eq!(vault.add_captures("pdf", false, None, "application/pdf", &bytes, Some(sheets)).unwrap(), first);
+    assert_eq!(vault.add_captures("pdf", false, None, "application/pdf", &bytes, Some(sheets), None).unwrap(), first);
     for (id, code) in [(first, "A01-8"), (first + 1, "A01-9")] {
         let job = clean_next(&vault);
         assert_eq!(job.id, id);
@@ -610,10 +652,10 @@ fn only_photos_outside_notebooks_can_be_deleted() {
 
     // The pages of a PDF share a file. Its first page may be gone when it is sent again.
     let before = on_disk();
-    let first = vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2)).unwrap();
+    let first = vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2), None).unwrap();
     vault.delete_photo(first).unwrap();
     assert_eq!(on_disk(), before + 1);
-    assert_eq!(vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2)).unwrap(), first + 1);
+    assert_eq!(vault.add_captures("pdf", false, None, "application/pdf", b"%PDF", Some(2), None).unwrap(), first + 1);
     vault.delete_photo(first + 1).unwrap();
     assert_eq!(on_disk(), before);
 }
@@ -636,4 +678,96 @@ fn deleting_during_work_does_not_stop_the_other_page() {
     let job = vault.take_job(Stage::Read).unwrap().unwrap();
     read_and_file(&vault, &job, &|_, _| Ok(read(&["A01-5"]))).unwrap();
     assert_eq!(vault.version_json(right).unwrap()["state"], "filed");
+}
+
+#[test]
+fn a_photo_can_be_one_page_or_an_open_book() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    vault.add_notebook("", None).unwrap();
+    // A single sheet, taken as an open book.
+    let sheet = snap(&vault, "1", &photo(1), None, &[read(&[]), read(&[])]);
+    assert_eq!(vault.versions(sheet).unwrap().len(), 1, "one page");
+
+    // An open book, by mistake called a page and back.
+    let id = snap(&vault, "2", &paper(2, 1100), None, &[read(&["A01-7"])]);
+    let sides = || vault.versions(id).unwrap().into_iter().map(|v| (v.id, v.side, v.state)).collect::<Vec<_>>();
+    let page = sides()[0].0;
+    set_book(&vault, page, true).unwrap();
+    assert_eq!(sides()[0], (page, "left".into(), "filed".into()), "it stays in its notebook");
+    let job = clean_next(&vault);
+    read_and_file(&vault, &job, &|_, _| Ok(read(&["A01-8"]))).unwrap();
+    vault.finish_job(&job, Ok(())).unwrap();
+    // Half as wide as the page before, so the app asks.
+    let garden = vault.versions(id).unwrap()[0].notebook.unwrap();
+    vault.file(sides()[1].0, garden, Some(8), Taken::Ask, true, false, &[reason("you")]).unwrap();
+    let other = sides()[1].clone();
+    assert_eq!((&*other.1, &*other.2), ("right", "filed"));
+    assert!(vault.versions(id).unwrap().iter().all(|v| v.cleaned));
+
+    set_book(&vault, other.0, false).unwrap();
+    assert_eq!(sides(), [(page, "left".into(), "discarded".into()), (other.0, "single".into(), "filed".into())]);
+    set_book(&vault, other.0, true).unwrap();
+    let again = sides();
+    assert_eq!(again.len(), 2, "the hidden page is used again");
+    assert!(again.contains(&(page, "left".into(), "pending".into())) && again.contains(&(other.0, "right".into(), "filed".into())));
+
+    // Both pages share the fold, until the user moves one.
+    assert!(find_edges(&vault, page).unwrap());
+    let mut quad = vault.versions(id).unwrap()[0].quad;
+    quad.0[1][0] -= 0.1;
+    vault.set_corners(page, &quad, Whole::Yes).unwrap();
+    assert!(find_edges(&vault, other.0).unwrap());
+    assert_eq!(vault.versions(id).unwrap()[0].quad, quad, "corners set by hand stay");
+}
+
+#[test]
+fn pages_are_listed_by_the_day_they_were_photographed() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let garden = vault.add_notebook("Garden", None).unwrap();
+    let day = 1_790_000_000;
+    // Sent in another order than they were taken. The last one claims to be from the future.
+    let taken = [day + 86_400, day, day + 20 * 86_400, i64::MAX];
+    let pages: Vec<i64> = (0..4)
+        .map(|n| {
+            vault.add_captures(&format!("p{n}"), false, None, "image/jpeg", &photo(n), None, Some(taken[n as usize])).unwrap();
+            let job = clean_next(&vault);
+            vault.versions(job.id).unwrap()[0].id
+        })
+        .collect();
+    vault.file(pages[0], garden, Some(1), Taken::Ask, true, false, &[reason("you")]).unwrap();
+
+    let ids = |answer: serde_json::Value| -> Vec<i64> { answer["pages"].as_array().unwrap().iter().map(|p| p["id"].as_i64().unwrap()).collect() };
+    let list = |filter| ids(vault.search_json(&Query::new(""), &filter).unwrap());
+    assert_eq!(list(Filter::default()), [pages[3], pages[2], pages[0], pages[1]]);
+    assert_eq!(list(Filter { from: Some(day), to: Some(day + 86_400), ..Filter::default() }), [pages[1]]);
+    assert_eq!(vault.times(None, day, day + 86_401).unwrap(), [day, day + 86_400]);
+    assert_eq!(vault.times(Some(garden), day, day + 30 * 86_400).unwrap(), [day + 86_400]);
+}
+
+#[test]
+fn a_chosen_cover_is_kept() {
+    use inkognize::store::Style;
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let a = vault.add_notebook("one", None).unwrap();
+    let look = |vault: &Vault| vault.notebooks_json().unwrap()[0].clone();
+    assert!(look(&vault)["style"]["art"].is_null() && look(&vault)["cover"].is_null());
+
+    let style = |art: &str, title: &str| Style { art: Some(art.into()), title: Some(title.into()), banner: None };
+    vault.set_style(a, &style("night", "#8c2f1d")).unwrap();
+    for (art, title) in [("nothing", "#8c2f1d"), ("night", "red"), ("night", "#8c2f1"), ("night", "#8c2f1g")] {
+        assert!(vault.set_style(a, &style(art, title)).is_err(), "{art} {title}");
+    }
+    assert!(vault.set_style(a + 1, &style("night", "#8c2f1d")).is_err());
+    vault.set_cover(a, &photo(1)).unwrap();
+    let first = look(&vault)["cover"].clone();
+    vault.set_cover(a, &photo(2)).unwrap();
+    assert_ne!(look(&vault)["cover"], first, "a new picture has a new address");
+    drop(vault);
+
+    let keys = VaultFile::load(&folder.0.join("vault.json")).unwrap().unlock("correct horse").unwrap();
+    let vault = Vault::open(&folder.0, keys).unwrap();
+    assert_eq!((look(&vault)["style"]["art"].as_str(), look(&vault)["style"]["title"].as_str()), (Some("night"), Some("#8c2f1d")));
 }

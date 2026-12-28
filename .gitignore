@@ -1,5 +1,5 @@
 /target
-/Inkognize.exe
+/Inkognize*.exe
 /dist
 /config.txt
 /.claude

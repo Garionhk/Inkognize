@@ -6,6 +6,7 @@
 use std::{fs, path::Path, time::Instant};
 
 use crate::{
+    book::Cut,
     imaging::{self, Corner, Quad},
     reader::Ollama,
 };
@@ -35,17 +36,18 @@ fn measure(folder: &Path, ollama: &Ollama, save: Option<&Path>) -> Result<(), St
         let photo = imaging::decode(&fs::read(file).map_err(|e| e.to_string())?)?;
         let found = imaging::find_page(&photo);
         let quad = found.unwrap_or(Quad::FULL);
-        let sides: Vec<(Quad, Vec<Corner>)> = if expected.len() == 2 {
-            let [l, r] = imaging::split_spread(&photo, &quad);
+        let sides: Vec<(Cut, Vec<Corner>)> = if expected.len() == 2 {
+            let found = imaging::find_spread(&photo, found.as_ref()).map(|f| f.0);
+            let [l, r] = found.unwrap_or_else(|| imaging::split_spread(&photo, &quad).map(Cut::from));
             vec![(l, vec![Corner::Left]), (r, vec![Corner::Right])]
         } else {
-            vec![(quad, vec![Corner::Left, Corner::Right])]
+            vec![(quad.into(), vec![Corner::Left, Corner::Right])]
         };
-        for (i, ((quad, corners), expected)) in sides.iter().zip(&expected).enumerate() {
-            let page = imaging::page(&photo, quad);
+        for (i, ((cut, corners), expected)) in sides.iter().zip(&expected).enumerate() {
+            let page = imaging::page(&photo, &cut.quad, cut.bend.as_ref());
             let image_ms = start.elapsed().as_millis();
             let read = ollama.read_code(&page, corners).map_err(|e| format!("Ollama: {e:?}"))?;
-            let look = imaging::paper_look(&page, quad, found.is_some());
+            let look = imaging::paper_look(&page, &cut.quad, found.is_some());
             let verdict = match expected {
                 Some(code) => {
                     coded += 1;

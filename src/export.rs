@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use image::{GrayImage, RgbImage};
+use image::{GrayImage, RgbImage, imageops::FilterType};
 use krilla::{
     Document,
     color::rgb,
@@ -16,12 +16,14 @@ use krilla::{
     text::{Font, TextDirection},
 };
 use serde::Deserialize;
-use vtracer::{Color, ColorImage, Config, Pipeline, Preset, VectorDoc, ir::{Paint, PathCmd}};
+use vtracer::{Color, ColorImage, Config, Pipeline, Preset, VectorDoc, ir::{Paint, PathCmd, Shape}};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     digest::Digest,
+    drawing::Drawing,
     error::{Error, Result},
+    imaging::fit,
     ink::Pens,
     lines::Area,
     store::Vault,
@@ -78,11 +80,6 @@ pub fn export(vault: &Vault, pages: &[Page], format: Format) -> Result<Exported>
 
 // ---- traced ink ----
 
-fn contrast(vault: &Vault, page: &Page) -> Result<GrayImage> {
-    let (_, bytes) = vault.read_file(&vault.version_file(page.version, "contrast")?)?;
-    Ok(image::load_from_memory(&bytes).map_err(failed)?.into_luma8())
-}
-
 fn color(vault: &Vault, page: &Page) -> Result<RgbImage> {
     let (_, bytes) = vault.read_file(&vault.version_file(page.version, "color")?)?;
     Ok(image::load_from_memory(&bytes).map_err(failed)?.into_rgb8())
@@ -100,22 +97,71 @@ fn pixels(image: &GrayImage) -> ColorImage {
 
 /// Trace the ink of each pen on its own, in its color. In an SVG each pen is
 /// a group, so it can be selected or recolored at once.
-fn trace(tracer: &Pipeline, ink: &GrayImage, color: &RgbImage) -> Result<VectorDoc> {
+fn trace(tracer: &Pipeline, drawing: &Drawing, color: &RgbImage) -> Result<VectorDoc> {
+    let ink = &drawing.ink;
     let pens = Pens::find(color, ink);
     let mut out = VectorDoc::new(ink.width(), ink.height());
-    for (pen, &[r, g, b]) in pens.colors.iter().enumerate() {
-        let mut doc = tracer.run(&pixels(&pens.layer(ink, pen))).map_err(failed)?;
+    // A washed-out photo makes black print gray. All pens get the same push,
+    // so a pencil stays lighter than the pen next to it.
+    let light = |c: &[u8; 3]| (f32::from(c[0]) * 299.0 + f32::from(c[1]) * 587.0 + f32::from(c[2]) * 114.0) / 1000.0;
+    let darkest = pens.colors.iter().map(light).fold(244.0, f32::min);
+    let push = (190.0 / (244.0 - darkest).max(1.0)).clamp(1.0, 1.8);
+    for &[left, top, right, bottom] in &drawing.pictures {
+        out.shapes.append(&mut picture(&image::imageops::crop_imm(color, left, top, right - left, bottom - top).to_image(), left, top)?);
+    }
+    for (pen, color) in pens.colors.iter().enumerate() {
+        let [r, g, b] = color.map(|c| (244.0 - (244.0 - f32::from(c)) * push).clamp(0.0, 255.0) as u8);
+        // At twice the size, small print gets round letters instead of steps.
+        let layer = pens.layer(ink, pen);
+        let large = image::imageops::resize(&layer, layer.width() * 2, layer.height() * 2, FilterType::CatmullRom);
+        let mut doc = tracer.run(&pixels(&large)).map_err(failed)?;
         for shape in &mut doc.shapes {
             shape.paint = Paint::Solid(Color::new(r, g, b));
+            place(shape, 0.5, 0.0, 0.0);
         }
         out.shapes.append(&mut doc.shapes);
     }
     Ok(out)
 }
 
-fn svg(vault: &Vault, page: &Page) -> Result<String> {
+/// Trace a printed picture as areas of color.
+fn picture(image: &RgbImage, left: u32, top: u32) -> Result<Vec<Shape>> {
+    // The grain of print and camera would become thousands of dots.
+    let small = fit(image, 900);
+    let small = image::imageops::blur(&small, 0.8);
+    let config = Config { filter_speckle: 3, color_precision: 7, layer_difference: 12, simplify: Some(0.5), path_precision: Some(1), ..Config::default() };
+    let mut colors = ColorImage::new_w_h(small.width() as usize, small.height() as usize);
+    colors.pixels = small.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2], 255]).collect();
+    let mut doc = config.build().map_err(failed)?.run(&colors).map_err(failed)?;
+    let scale = f64::from(image.width()) / f64::from(small.width());
+    for shape in &mut doc.shapes {
+        place(shape, scale, left.into(), top.into());
+    }
+    Ok(doc.shapes)
+}
+
+fn place(shape: &mut Shape, scale: f64, left: f64, top: f64) {
+    for command in shape.path.subpaths.iter_mut().flat_map(|s| &mut s.commands) {
+        let points: &mut [_] = match command {
+            PathCmd::MoveTo(p) | PathCmd::LineTo(p) => &mut [p],
+            PathCmd::CubicTo(a, b, p) => &mut [a, b, p],
+            PathCmd::Close => &mut [],
+        };
+        for p in points {
+            p.x = p.x * scale + left;
+            p.y = p.y * scale + top;
+        }
+    }
+}
+
+/// A page after `imaging::clean` as an SVG.
+pub fn draw(color: &RgbImage) -> Result<String> {
     let tracer = tracer().build().map_err(failed)?;
-    Ok(tracer.writer.write(&trace(&tracer, &contrast(vault, page)?, &color(vault, page)?)?))
+    Ok(tracer.writer.write(&trace(&tracer, &Drawing::find(color), color)?))
+}
+
+fn svg(vault: &Vault, page: &Page) -> Result<String> {
+    draw(&color(vault, page)?)
 }
 
 fn svgs(vault: &Vault, pages: &[Page]) -> Result<Vec<u8>> {
@@ -264,8 +310,9 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
     let tracer = tracer().build().map_err(failed)?;
     let mut document = Document::new();
     for page in pages {
-        let mut ink = contrast(vault, page)?;
-        let (w, h) = (ink.width() as f32, ink.height() as f32);
+        let color = color(vault, page)?;
+        let (w, h) = (color.width() as f32, color.height() as f32);
+        let mut drawing = (format != Format::Scan).then(|| Drawing::find(&color));
         let scale = HEIGHT / h;
         let size = Size::from_wh(w * scale, HEIGHT).ok_or_else(|| failed("empty page"))?;
         let mut sheet = document.start_page_with(PageSettings::new(size));
@@ -294,7 +341,9 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
                 let natural: f32 = fonts.split(line).iter().map(|p| p.2).sum::<f32>() * size;
                 let right = place[2].min(place[0] + natural);
                 fonts.draw(&mut surface, line, [place[0], place[1], right, place[3]], Some(size));
-                erase(&mut ink, &area);
+                if let Some(drawing) = &mut drawing {
+                    erase(&mut drawing.ink, &area);
+                }
             }
             // What has no typed text stays as ink: drawings, but also lines
             // whose place isn't certain. So nothing is missing.
@@ -314,14 +363,14 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
                 surface.draw_path(&path);
             }
         }
-        if format == Format::Scan {
-            let (_, jpeg) = vault.read_file(&vault.version_file(page.version, "color")?)?;
-            surface.draw_image(Image::from_jpeg(jpeg.to_vec().into(), true).map_err(failed)?, size);
-        } else {
-            let doc = trace(&tracer, &ink, &color(vault, page)?)?;
+        if let Some(drawing) = &drawing {
+            let doc = trace(&tracer, drawing, &color)?;
             surface.push_transform(&Transform::from_scale(scale, scale));
             draw_ink(&mut surface, &doc);
             surface.pop();
+        } else {
+            let (_, jpeg) = vault.read_file(&vault.version_file(page.version, "color")?)?;
+            surface.draw_image(Image::from_jpeg(jpeg.to_vec().into(), true).map_err(failed)?, size);
         }
         surface.finish();
         sheet.finish();

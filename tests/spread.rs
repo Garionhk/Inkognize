@@ -1,7 +1,7 @@
 //! Open books, drawn as a camera sees them: curved pages, a tilted camera and light from one side.
 
 use image::{Rgb, RgbImage};
-use inkognize::imaging::{Quad, find_page, split_spread};
+use inkognize::imaging::{Quad, Whole, find_page, find_spread, page, split_spread};
 
 #[derive(Clone, Copy)]
 struct Book {
@@ -23,12 +23,14 @@ struct Book {
     /// The left page fades by this much towards the fold, and the right one begins bright.
     step: f32,
     table: [f32; 3],
+    /// Light from all around: how bright steep paper is at least.
+    soft: f32,
 }
 
 const LIGHT: [f32; 3] = [205.0, 200.0, 192.0];
 
 const PLAIN: Book =
-    Book { name: "plain", bulge: 0.06, shade: 0.35, light: 0.0, turn: 0.0, lean: [0.0, 0.0], margin: 0.0, crease: 0.0, step: 0.0, table: [95.0, 70.0, 50.0] };
+    Book { name: "plain", bulge: 0.06, shade: 0.35, light: 0.0, turn: 0.0, lean: [0.0, 0.0], margin: 0.0, crease: 0.0, step: 0.0, table: [95.0, 70.0, 50.0], soft: 0.0 };
 
 const BOOKS: [Book; 20] = [
     PLAIN,
@@ -79,6 +81,11 @@ impl Book {
 
     /// The photo, and where the ends of the fold are in it.
     fn photo(&self) -> (RgbImage, [[f32; 2]; 2]) {
+        self.shot(false)
+    }
+
+    /// As a `map`, each color tells which place of the book is seen there.
+    fn shot(&self, map: bool) -> (RgbImage, [[f32; 2]; 2]) {
         let (w, h) = (1500u32, 1125u32);
         let ray = self.camera(w as f32);
         let (sin, cos) = self.turn.sin_cos();
@@ -99,12 +106,16 @@ impl Book {
                     *end = ([ix as f32 / w as f32, iy as f32 / h as f32], off);
                 }
             }
+            if map {
+                return Rgb([((x + 1.2) * 100.0) as u8, ((y + 0.8) * 150.0) as u8, 0]);
+            }
             let grain = ((ix * 7919 + iy * 104_729) % 17) as f32 / 4.0;
             if x.abs() > 1.0 || y.abs() > TALL / 2.0 {
                 return Rgb(self.table.map(|c| (c + grain) as u8));
             }
             let slope = (self.height(x + 0.01) - self.height(x - 0.01)) / 0.02;
             let facing = (1.0 + slope * -self.light) / (1.0 + slope * slope).sqrt();
+            let facing = facing.max(self.soft);
             let lit = (0.9 * facing + 0.08 * self.light * x).clamp(0.3, 1.05) * (1.0 - self.shade * (-x.abs() * 22.0).exp());
             let lit = if x < 0.0 { lit * (1.0 - self.step * (x * 5.0).exp()) } else { lit };
             let mut paper = [238.0, 234.0, 222.0];
@@ -128,6 +139,118 @@ impl Book {
         });
         (image, ends.map(|e| e.0))
     }
+}
+
+/// What hides the lower edge of a book.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hidden {
+    Nothing,
+    /// Fingers that hold the book open at the fold.
+    Fingers,
+    /// A whole hand, over a third of the edge.
+    Hand,
+    /// The photo ends too early. Only the ends of the edge are in it.
+    Border,
+}
+
+impl Hidden {
+    /// Hide it in the photo. `end` is the lower end of the fold.
+    fn draw(self, photo: &mut RgbImage, map: &mut RgbImage, end: [f32; 2]) {
+        let (w, h) = (photo.width() as f32, photo.height() as f32);
+        // Left, right and height of each, in shares of the photo.
+        let parts: &[[f32; 3]] = match self {
+            Self::Nothing => &[],
+            Self::Fingers => &[[-0.064, -0.026, 0.1], [-0.019, 0.019, 0.15], [0.041, 0.079, 0.12]],
+            Self::Hand => &[[-0.18, 0.12, 0.07], [-0.12, -0.08, 0.11], [-0.07, -0.03, 0.14], [-0.02, 0.02, 0.16], [0.03, 0.07, 0.14]],
+            Self::Border => {
+                let rows = ((end[1] + 0.012) * h) as u32;
+                for image in [photo, map] {
+                    *image = image::imageops::crop_imm(image, 0, 0, image.width(), rows).to_image();
+                }
+                return;
+            }
+        };
+        for [from, to, tip] in parts {
+            let (middle, half) = ((end[0] + (from + to) / 2.0) * w, (to - from) / 2.0 * w);
+            let round = half.min(28.0);
+            let top = (end[1] - tip) * h;
+            for (x, y, pixel) in photo.enumerate_pixels_mut() {
+                let dx = ((x as f32 - middle).abs() - half + round).max(0.0);
+                let dy = (top + round - y as f32).max(0.0);
+                if dx.hypot(dy) < round {
+                    *pixel = Rgb([205, 150, 125]);
+                }
+            }
+        }
+    }
+}
+
+const ROOM: Book = Book { soft: 0.7, shade: 0.25, ..PLAIN };
+
+const CURVED: [Book; 6] = [
+    Book { name: "curved, dark fold", bulge: 0.2, shade: 0.55, table: [60.0, 45.0, 35.0], ..ROOM },
+    Book { name: "curved", bulge: 0.2, shade: 0.35, ..ROOM },
+    Book { name: "curved, light from the side", bulge: 0.2, light: 0.7, ..ROOM },
+    Book { name: "curved, camera askew", bulge: 0.2, lean: [0.4, 0.5], turn: 0.05, ..ROOM },
+    Book { name: "curved, no shadow", bulge: 0.25, shade: 0.0, turn: -0.06, ..ROOM },
+    Book { name: "curved, one page in shadow", bulge: 0.2, step: 0.3, ..ROOM },
+];
+
+#[test]
+fn curved_pages_are_unrolled_even_when_the_lower_edge_is_hidden() {
+    let mut failed = Vec::new();
+    for book in CURVED {
+        for hidden in [Hidden::Nothing, Hidden::Fingers, Hidden::Hand, Hidden::Border] {
+            for turn in if hidden == Hidden::Fingers && book.turn != 0.0 { 0..4 } else { 0..1 } {
+                let (mut photo, fold) = book.photo();
+                let mut map = book.shot(true).0;
+                hidden.draw(&mut photo, &mut map, fold[1]);
+                for _ in 0..turn {
+                    photo = image::imageops::rotate90(&photo);
+                    map = image::imageops::rotate90(&map);
+                }
+                let name = format!("{} {hidden:?} turn {turn}", book.name);
+                let Some((cuts, whole)) = find_spread(&photo, None) else {
+                    failed.push(format!("{name}: no book"));
+                    continue;
+                };
+                // Written evenly, so only the usual way of turning can be known.
+                let upside = turn == 2 || turn == 3;
+                let mut worst = [0.0f32; 2];
+                for (side, cut) in cuts.iter().enumerate() {
+                    // The map's colors are places, so without evening out the light.
+                    let flat = match &cut.bend {
+                        Some(bend) => bend.flatten(&map, &cut.quad, 2600.0),
+                        None => page(&map, &cut.quad, None),
+                    };
+                    for (u, v) in (1..10).flat_map(|u| (1..10).map(move |v| (u as f32 / 10.0, v as f32 / 10.0))) {
+                        let [x, y, _] = flat.get_pixel((u * flat.width() as f32) as u32, (v * flat.height() as f32) as u32).0;
+                        let (x, y) = (f32::from(x) / 100.0 - 1.2, (f32::from(y) / 150.0 - 0.8) / TALL + 0.5);
+                        let (x, y) = if upside { (-x, 1.0 - y) } else { (x, y) };
+                        let expected = if side == 0 { u - 1.0 } else { u };
+                        worst = [worst[0].max((x - expected).abs()), worst[1].max((y - v).abs())];
+                    }
+                }
+                // Almost the whole edge is outside the photo.
+                let limit = if hidden == Hidden::Border { 0.06 } else { 0.02 };
+                println!("{name:45} {whole:?} off by {worst:.3?}");
+                if (whole != Some(Whole::Yes)) != (hidden == Hidden::Border) || worst[0] > 0.06 || worst[1] > limit {
+                    failed.push(format!("{name}: {whole:?} {worst:?}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_single_sheet_is_not_cut_in_half() {
+    let sheet = |x: u32, y: u32| {
+        let written = y % 40 < 5 && (380..900).contains(&x) && (x / 9) % 5 < 3;
+        if (300..1000).contains(&x) && (150..1100).contains(&y) { if written { 50 } else { 225 } } else { 70 }
+    };
+    let photo = RgbImage::from_fn(1300, 1250, |x, y| Rgb([sheet(x, y); 3]));
+    assert!(find_spread(&photo, find_page(&photo).as_ref()).is_none());
 }
 
 /// The ends of the fold when the photo is saved lying on its side, both ways.
@@ -181,9 +304,12 @@ fn the_fold_is_found_in_every_light() {
         let [left, _] = split_spread(&photo, &found.unwrap_or(Quad::FULL));
         if let Ok(folder) = std::env::var("SHOW_SPREADS") {
             for (quad, side) in split_spread(&photo, &found.unwrap_or(Quad::FULL)).iter().zip(["left", "right"]) {
-                inkognize::imaging::clean(&inkognize::imaging::page(&photo, quad)).color.save(format!("{folder}/{} {side}.png", book.name)).unwrap();
+                inkognize::imaging::clean(&inkognize::imaging::page(&photo, quad, None)).color.save(format!("{folder}/{} {side}.png", book.name)).unwrap();
             }
         }
+        let known = find_spread(&photo, found.as_ref()).map(|f| f.0[0].quad.0[1][0] - fold[0][0]);
+        println!("{:25} as a book: {known:?}", book.name);
+        assert!(known.is_none_or(|off| off.abs() < 0.012), "{}: {known:?}", book.name);
         // Sideways error at both ends, in percent of the photo's width.
         let off = [left.0[1][0] - fold[0][0], left.0[2][0] - fold[1][0]].map(|v| v * 100.0);
         println!("{:25} outline {:5} off by {:5.1} {:5.1}", book.name, found.is_some(), off[0], off[1]);

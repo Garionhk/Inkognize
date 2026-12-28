@@ -1,6 +1,6 @@
 //! Page cleanup in plain Rust: find the page, straighten it, even out the
 //! light, find the code box. A page is always the original photo plus four
-//! corners, so every other image can be made again.
+//! corners, and a shape if it is curved, so every other image can be made again.
 
 use std::io::Cursor;
 
@@ -10,7 +10,7 @@ use image::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::decide::Paper;
+use crate::{book::{self, Bend, Cut}, decide::Paper};
 
 /// Longest side of a cleaned page.
 const PAGE_SIZE: f32 = 2600.0;
@@ -101,7 +101,7 @@ pub fn thumbnail(image: &RgbImage, size: u32) -> Vec<u8> {
     jpeg(&DynamicImage::ImageRgb8(fit(image, size)), 82)
 }
 
-fn fit(image: &RgbImage, size: u32) -> RgbImage {
+pub(crate) fn fit(image: &RgbImage, size: u32) -> RgbImage {
     let scale = size as f32 / image.width().max(image.height()) as f32;
     if scale >= 1.0 {
         return image.clone();
@@ -113,10 +113,10 @@ fn fit(image: &RgbImage, size: u32) -> RgbImage {
 // ---- perspective ----
 
 /// Maps the unit square onto four points.
-struct Projection([f32; 8]);
+pub(crate) struct Projection([f32; 8]);
 
 impl Projection {
-    fn new(q: &[Point; 4]) -> Self {
+    pub(crate) fn new(q: &[Point; 4]) -> Self {
         let [a, b, c, d] = *q;
         let (sx, sy) = (a[0] - b[0] + c[0] - d[0], a[1] - b[1] + c[1] - d[1]);
         let (dx1, dy1) = (b[0] - c[0], b[1] - c[1]);
@@ -136,7 +136,14 @@ impl Projection {
         ])
     }
 
-    fn at(&self, u: f32, v: f32) -> Point {
+    /// The way back, from the four points onto the unit square.
+    pub(crate) fn back(&self) -> Self {
+        let [a, b, c, d, e, f, g, h] = self.0;
+        let last = a * e - b * d;
+        Self([e - f * h, c * h - b, b * f - c * e, f * g - d, a - c * g, c * d - a * f, d * h - e * g, b * g - a * h].map(|v| v / last))
+    }
+
+    pub(crate) fn at(&self, u: f32, v: f32) -> Point {
         let m = &self.0;
         let w = m[6] * u + m[7] * v + 1.0;
         [(m[0] * u + m[1] * v + m[2]) / w, (m[3] * u + m[4] * v + m[5]) / w]
@@ -168,7 +175,7 @@ pub fn straighten(photo: &RgbImage, quad: &Quad, size: f32) -> RgbImage {
     })
 }
 
-fn sample(image: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
+pub(crate) fn sample(image: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
     let x = x.clamp(0.0, image.width() as f32 - 1.0);
     let y = y.clamp(0.0, image.height() as f32 - 1.0);
     let (x0, y0) = (x as u32, y as u32);
@@ -315,7 +322,7 @@ fn fit_sides(colors: &[Vec<u8>; 3], w: usize, h: usize, quad: &[Point; 4]) -> Op
     (0..4).all(|i| cross(corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4]) > 0.0).then_some(corners)
 }
 
-fn median(values: &mut [f32]) -> f32 {
+pub(crate) fn median(values: &mut [f32]) -> f32 {
     let at = values.len() / 2;
     *values.select_nth_unstable_by(at, f32::total_cmp).1
 }
@@ -482,6 +489,18 @@ fn largest_quad(hull: &[Point]) -> Option<[Point; 4]> {
     best.1
 }
 
+/// Find both pages of an open book, and whether all of it is in the photo if
+/// that isn't as for the outline. `None` when it looks like a single page.
+pub fn find_spread(photo: &RgbImage, outline: Option<&Quad>) -> Option<([Cut; 2], Option<Whole>)> {
+    if let Some((pages, whole)) = book::find(photo) {
+        return Some((pages, Some(whole)));
+    }
+    // A flat book has a shadow in its middle.
+    let quad = outline.unwrap_or(&Quad::FULL);
+    let fold = upright(photo, quad).1?;
+    fold.iter().all(|f| (f - 0.5).abs() < 0.035).then(|| (split_spread(photo, quad).map(Cut::from), None))
+}
+
 /// Split an open spread at the fold into its left and right page.
 pub fn split_spread(photo: &RgbImage, spread: &Quad) -> [Quad; 2] {
     let (spread, fold) = upright(photo, spread);
@@ -520,7 +539,7 @@ fn upright(photo: &RgbImage, spread: &Quad) -> (Quad, Option<[f32; 2]>) {
 
 /// Pages are written from the top left. Positive when the ink of a spread is
 /// nearer to there, negative when it is upside down, near 0 when nobody can tell.
-fn top_left_filled(flat: &RgbImage) -> f32 {
+pub(crate) fn top_left_filled(flat: &RgbImage) -> f32 {
     let (w, h) = (flat.width() as usize, flat.height() as usize);
     let gray: Vec<u8> = flat.pixels().map(luma).collect();
     // Closing removes ink, but keeps shadows and fingers.
@@ -642,10 +661,13 @@ pub struct Cleaned {
     pub contrast: GrayImage,
 }
 
-/// A straightened page before its edges are trimmed. The code is read here,
+/// A straightened page in even light, before its edges are trimmed. The code is read here,
 /// so trimming can't cut it off.
-pub fn page(photo: &RgbImage, quad: &Quad) -> RgbImage {
-    straighten(photo, quad, PAGE_SIZE)
+pub fn page(photo: &RgbImage, quad: &Quad, bend: Option<&Bend>) -> RgbImage {
+    match bend {
+        Some(bend) => bend.relight(bend.flatten(photo, quad, PAGE_SIZE)),
+        None => straighten(photo, quad, PAGE_SIZE),
+    }
 }
 
 pub fn clean(page: &RgbImage) -> Cleaned {
@@ -807,9 +829,9 @@ fn enlarged(image: DynamicImage, width: u32) -> Vec<u8> {
     jpeg(&image.resize_exact(width, height, FilterType::CatmullRom), 92)
 }
 
-struct Component {
-    pixels: Vec<usize>,
-    bounds: [usize; 4],
+pub(crate) struct Component {
+    pub(crate) pixels: Vec<usize>,
+    pub(crate) bounds: [usize; 4],
 }
 
 impl Component {
@@ -841,7 +863,7 @@ impl Component {
     }
 }
 
-fn components(mask: &[u8], w: usize, h: usize) -> Vec<Component> {
+pub(crate) fn components(mask: &[u8], w: usize, h: usize) -> Vec<Component> {
     let mut seen = vec![false; mask.len()];
     let mut out = Vec::new();
     for start in 0..mask.len() {
@@ -1018,7 +1040,7 @@ pub fn similarity(a: &GrayImage, b: &GrayImage) -> f32 {
 // ---- helpers on plain gray buffers ----
 
 /// Maximum (`grow`) or minimum over a square window.
-fn spread_value(data: &[u8], w: usize, h: usize, radius: usize, grow: bool) -> Vec<u8> {
+pub(crate) fn spread_value(data: &[u8], w: usize, h: usize, radius: usize, grow: bool) -> Vec<u8> {
     let pick = |values: &mut dyn Iterator<Item = u8>| {
         if grow { values.max() } else { values.min() }.unwrap()
     };
@@ -1040,7 +1062,7 @@ fn spread_value(data: &[u8], w: usize, h: usize, radius: usize, grow: bool) -> V
     out
 }
 
-fn box_blur(data: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+pub(crate) fn box_blur(data: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     let mean = |values: &mut dyn Iterator<Item = u8>| {
         let (sum, n) = values.fold((0u32, 0u32), |(s, n), v| (s + u32::from(v), n + 1));
         (sum / n) as u8
@@ -1063,7 +1085,7 @@ fn box_blur(data: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
 }
 
 /// The brightness that best separates two groups.
-fn otsu(data: &[u8]) -> u8 {
+pub(crate) fn otsu(data: &[u8]) -> u8 {
     let mut histogram = [0f64; 256];
     for &v in data {
         histogram[v as usize] += 1.0;
@@ -1121,7 +1143,7 @@ mod tests {
         for (found, real) in quad.0.iter().zip(CORNERS) {
             assert!((found[0] - real[0]).abs() < 0.02 && (found[1] - real[1]).abs() < 0.02, "{quad:?}");
         }
-        let page = page(&photo, &quad);
+        let page = page(&photo, &quad, None);
         let look = paper_look(&page, &quad, true);
         assert!((look.ruling.unwrap() - 0.03).abs() < 0.001, "{look:?}");
         assert!(look.aspect.is_some());

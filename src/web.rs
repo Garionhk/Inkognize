@@ -35,7 +35,7 @@ use crate::{
     reader::Ollama,
     search,
     digest::Digest,
-    store::{Again, Filed, Filter, Stage, Taken, Vault},
+    store::{Again, Filed, Filter, Stage, Style, Taken, Vault},
     worker,
 };
 
@@ -263,6 +263,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(|| page("text/html; charset=utf-8", include_str!("../web/index.html"))))
         .route("/app.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/app.js"))))
         .route("/text.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/text.js"))))
+        .route("/viewer.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/viewer.js"))))
+        .route("/dates.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/dates.js"))))
+        .route("/art/{name}", get(art))
         .route("/camera.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/camera.js"))))
         .route("/style.css", get(|| page("text/css; charset=utf-8", include_str!("../web/style.css"))))
         .route("/sw.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/sw.js"))))
@@ -291,6 +294,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/versions/{id}/confirm", post(confirm))
         .route("/api/versions/{id}/corners", post(corners))
         .route("/api/versions/{id}/edges", post(edges))
+        .route("/api/versions/{id}/book", post(set_book))
         .route("/api/versions/{id}/whole", post(whole))
         .route("/api/versions/{id}/text", put(set_text))
         .route("/api/versions/{id}/digest", put(set_digest))
@@ -298,6 +302,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/read", post(read_again))
         .route("/api/read/stop", post(stop_reading))
         .route("/api/search", post(find))
+        .route("/api/times", get(times))
         .route("/api/versions/{id}/spots", post(spots))
         .route("/api/export", post(export_pages))
         .route("/api/backups", get(backups).post(start_backup))
@@ -319,6 +324,20 @@ pub fn https_router(app: Arc<App>) -> Router {
 
 async fn page(mime: &'static str, body: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body)
+}
+
+/// Covers that come with the app, each with a wide picture for its banners.
+async fn art(Path(name): Path<String>) -> Response {
+    macro_rules! pictures {
+        ($($name:literal)*) => {
+            match &*name { $($name => &include_bytes!(concat!("../web/art/", $name))[..],)* _ => return StatusCode::NOT_FOUND.into_response() }
+        };
+    }
+    let picture = pictures!(
+        "garden.webp" "garden-wide.webp" "work.webp" "work-wide.webp" "ideas.webp" "ideas-wide.webp"
+        "taipei.webp" "taipei-wide.webp" "recipes.webp" "recipes-wide.webp" "night.webp" "night-wide.webp"
+    );
+    ([(header::CONTENT_TYPE, "image/webp"), (header::CACHE_CONTROL, "public, max-age=604800")], picture).into_response()
 }
 
 /// Headers for every answer, and a check that changes come from our own page.
@@ -560,10 +579,14 @@ async fn add_notebook(Open(vault): Open, Json(body): Json<NewNotebook>) -> Resul
 struct NotebookChange {
     title: Option<String>,
     archived: Option<bool>,
+    style: Option<Style>,
 }
 
 async fn update_notebook(Open(vault): Open, Path(id): Path<i64>, Json(body): Json<NotebookChange>) -> Result<Json<Value>> {
     blocking(move || {
+        if let Some(style) = &body.style {
+            vault.set_style(id, style)?;
+        }
         vault.update_notebook(id, body.title.as_deref().map(str::trim), body.archived)?;
         Ok(Json(json!({})))
     })
@@ -574,17 +597,28 @@ async fn notebook_pages(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<V
     blocking(move || Ok(Json(vault.notebook_pages_json(id)?))).await
 }
 
-async fn set_notebook_photo(Open(vault): Open, Path((id, photo)): Path<(i64, String)>, body: Bytes) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+struct Cut {
+    /// It is a photo of the real cover, with the table around it.
+    #[serde(default)]
+    cut: bool,
+}
+
+async fn set_notebook_photo(Open(vault): Open, Path((id, photo)): Path<(i64, String)>, Query(Cut { cut }): Query<Cut>, body: Bytes) -> Result<Json<Value>> {
     blocking(move || {
         let image = imaging::decode(&body).map_err(|_| Error::Bad("unreadable_photo"))?;
-        let found = imaging::find_page(&image);
-        let quad = found.unwrap_or(Quad::FULL);
         match &*photo {
-            // Covers can be dark or patterned, so the cut may fail. Then the
-            // whole photo is kept.
-            "cover" => vault.set_cover(id, &imaging::thumbnail(&imaging::straighten(&image, &quad, 1600.0), 900))?,
+            "cover" => {
+                // Covers can be dark or patterned, so the cut may fail. Then the
+                // whole photo is kept.
+                let quad = if cut { imaging::find_page(&image) } else { None };
+                let cover = quad.map(|q| imaging::straighten(&image, &q, 1600.0)).unwrap_or(image);
+                vault.set_cover(id, &imaging::thumbnail(&cover, 1600))?;
+            }
             "inside" => {
-                let page = imaging::page(&image, &quad);
+                let found = imaging::find_page(&image);
+                let quad = found.unwrap_or(Quad::FULL);
+                let page = imaging::page(&image, &quad, None);
                 let look = imaging::paper_look(&page, &quad, found.is_some());
                 vault.set_inside(id, &imaging::thumbnail(&page, 1600), look)?;
             }
@@ -615,6 +649,8 @@ struct CaptureInfo {
     #[serde(default)]
     spread: bool,
     batch: Option<i64>,
+    /// When the photo was made, in seconds since 1970.
+    taken: Option<i64>,
 }
 
 async fn capture(Open(vault): Open, Query(info): Query<CaptureInfo>, body: Bytes) -> Result<Json<Value>> {
@@ -624,7 +660,7 @@ async fn capture(Open(vault): Open, Query(info): Query<CaptureInfo>, body: Bytes
         }
         let mime = imaging::mime(&body).ok_or(Error::Bad("unsupported_photo"))?;
         let sheets = if mime == "application/pdf" { Some(pdf::count(body.to_vec())?) } else { None };
-        let id = vault.add_captures(&info.client_id, info.spread, info.batch, mime, &body, sheets)?;
+        let id = vault.add_captures(&info.client_id, info.spread, info.batch, mime, &body, sheets, info.taken)?;
         Ok(Json(json!({ "id": id, "pages": sheets.unwrap_or(1) })))
     })
     .await
@@ -677,6 +713,9 @@ struct FileChoice {
     /// Add to the page that already has this number.
     #[serde(default)]
     new_version: bool,
+    /// Or keep both, with a letter behind the number of the new one.
+    #[serde(default)]
+    keep_both: bool,
 }
 
 async fn file_version(Open(vault): Open, Path(id): Path<i64>, Json(choice): Json<FileChoice>) -> Result<Json<Value>> {
@@ -684,7 +723,11 @@ async fn file_version(Open(vault): Open, Path(id): Path<i64>, Json(choice): Json
         if choice.number.is_some_and(|n| n == 0 || n > 9999) {
             return Err(Error::Bad("bad_number"));
         }
-        let taken = if choice.new_version { Taken::NewVersion } else { Taken::Ask };
+        let taken = match (choice.new_version, choice.keep_both) {
+            (true, _) => Taken::NewVersion,
+            (_, true) => Taken::KeepBoth,
+            _ => Taken::Ask,
+        };
         let filed = vault.file(id, choice.notebook, choice.number, taken, true, false, &[reason("you")])?;
         Ok(Json(match filed {
             Filed::Done => json!({}),
@@ -744,6 +787,14 @@ async fn corners(Open(vault): Open, Path(id): Path<i64>, Json(quad): Json<Quad>)
 
 async fn edges(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
     blocking(move || Ok(Json(json!({ "found": worker::find_edges(&vault, id)? })))).await
+}
+
+async fn set_book(Open(vault): Open, Path(id): Path<i64>, Json(book): Json<bool>) -> Result<Json<Value>> {
+    blocking(move || {
+        worker::set_book(&vault, id, book)?;
+        Ok(Json(json!({})))
+    })
+    .await
 }
 
 async fn whole(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Value>> {
@@ -820,13 +871,21 @@ struct Search {
 async fn find(Open(vault): Open, Json(body): Json<Search>) -> Result<Json<Value>> {
     blocking(move || {
         let query = search::Query::new(&body.query);
-        // Without words, a filter alone lists pages.
-        if query.is_empty() && !body.filter.narrows() {
-            return Ok(Json(json!({ "pages": [], "total": 0, "unread": 0 })));
-        }
+        // Without words, this lists pages by day.
         Ok(Json(vault.search_json(&query, &body.filter)?))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct Span {
+    notebook: Option<i64>,
+    from: i64,
+    to: i64,
+}
+
+async fn times(Open(vault): Open, Query(span): Query<Span>) -> Result<Json<Value>> {
+    blocking(move || Ok(Json(vault.times(span.notebook, span.from, span.to)?.into()))).await
 }
 
 async fn spots(Open(vault): Open, Path(id): Path<i64>, Json(body): Json<Search>) -> Result<Json<Value>> {
