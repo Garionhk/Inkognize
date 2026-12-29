@@ -10,6 +10,7 @@ pub mod imaging;
 pub mod reader;
 pub mod ink;
 pub mod lines;
+pub mod notes;
 pub mod pdf;
 pub mod probe;
 pub mod digest;

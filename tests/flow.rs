@@ -13,6 +13,7 @@ use inkognize::{
     crypto::{VaultFile, hex, random},
     decide::{CodeRead, reason},
     imaging::{self, Quad, Whole},
+    notes,
     pdf,
     reader::ReadError,
     store::{Again, Capture, Filter, Filed, JobError, Order, Stage, Taken, Vault},
@@ -566,7 +567,7 @@ fn every_format_can_be_exported() {
     assert_eq!(pages.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), ["A01-1", "A01-2"]);
     for (format, start) in [
         (Format::Scan, &b"%PDF"[..]), (Format::Vector, b"%PDF"), (Format::Text, b"%PDF"),
-        (Format::Svg, b"PK"), (Format::Docx, b"PK"), (Format::Markdown, b"# A01 Garden"),
+        (Format::Svg, b"PK"), (Format::Docx, b"PK"), (Format::Notes, b"PK"), (Format::Markdown, b"# A01 Garden"),
     ] {
         assert!(export::export(&vault, &pages, format).unwrap().bytes.starts_with(start), "{format:?}");
     }
@@ -844,4 +845,86 @@ fn a_new_cover_replaces_the_banner_of_the_one_before() {
     assert_eq!(vault.notebook_photo(a, "banner").unwrap(), file);
     vault.set_cover(a, &photo(3)).unwrap();
     assert!(banner().is_null() && vault.read_file(&file).is_err());
+}
+
+#[test]
+fn notes_in_a_vault_follow_the_pages_but_never_replace_what_the_user_wrote() {
+    let (folder, place) = (Folder::new(), Folder::new());
+    let vault = folder.vault();
+    let book = vault.add_notebook("Garden", None).unwrap();
+    let target = place.0.to_str().unwrap().to_owned();
+    let dir = place.0.join("Inkognize").join("A01 Garden");
+    let list = |sub: &str| {
+        let mut names: Vec<String> = fs::read_dir(dir.join(sub)).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file())
+            .map(|e| e.file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    let write = |again| {
+        let r = notes::write(&vault, &target, &vault.export_pages(Some(book), &[]).unwrap(), again).unwrap();
+        ([r.written, r.updated, r.same, r.waiting, r.gone, r.failed], r.left)
+    };
+    let about = |id, title: &str| vault.set_digest(id, &Digest { title: title.into(), ..Digest::default() }).unwrap();
+
+    let first = snap(&vault, "a", &photo(1), None, &[read(&["A01-1"])]);
+    let id = vault.versions(first).unwrap()[0].id;
+    assert_eq!(write(false).0, [0, 0, 0, 1, 0, 0], "not read yet");
+    assert!(work_text(&vault, "m", &|_| Ok("lamp".into())).unwrap());
+    about(id, "Light: one");
+    assert_eq!(write(false).0, [1, 0, 0, 0, 0, 0]);
+    assert_eq!(write(false).0, [0, 0, 1, 0, 0, 0]);
+    let file = dir.join("A01-1 Light one.md");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\nlamp\n") && text.contains(&format!("(pictures/{})", list("pictures")[0])));
+
+    // A new title changes the note, not its name.
+    about(id, "Light: two");
+    assert_eq!(write(false).0, [0, 1, 0, 0, 0, 0]);
+    assert!(fs::read_to_string(&file).unwrap().contains("Light: two"));
+
+    // Changed by the user: left alone, or a second file when asked.
+    fs::write(&file, "mine").unwrap();
+    about(id, "Light: three");
+    let (counts, left) = write(false);
+    assert_eq!(counts, [0; 6]);
+    assert_eq!(left, [notes::Left { id, label: "A01-1".into(), changed: true }]);
+    assert_eq!(write(true).0, [1, 0, 0, 0, 0, 0]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    let second = dir.join("A01-1 Light three.md");
+    assert!(second.is_file());
+
+    // Deleted there: it does not come back by itself.
+    fs::remove_file(&second).unwrap();
+    assert!(!write(false).1[0].changed);
+    assert!(!second.exists());
+    write(true);
+    assert!(second.exists());
+
+    // Moved to another page: the note moves, and the old name goes.
+    vault.file(id, book, Some(5), Taken::Ask, true, false, &[reason("you")]).unwrap();
+    assert_eq!(write(false).0, [0, 1, 0, 0, 0, 0]);
+    assert_eq!(list(""), ["A01-1 Light one.md", "A01-5 Light three.md"]);
+
+    // A better photo of the page takes over its note, and the old picture goes.
+    let better = snap(&vault, "b", &photo(2), None, &[read(&[])]);
+    let new = vault.versions(better).unwrap()[0].id;
+    assert!(work_text(&vault, "m", &|_| Ok("bright lamp".into())).unwrap());
+    about(new, "Better");
+    vault.file(new, book, Some(5), Taken::NewVersion, true, false, &[reason("you")]).unwrap();
+    let pictures = list("pictures").len();
+    assert_eq!(write(false).0, [0, 1, 0, 0, 0, 0]);
+    assert!(fs::read_to_string(dir.join("A01-5 Light three.md")).unwrap().contains("bright lamp"));
+    assert_eq!(list("pictures").len(), pictures);
+
+    // A deleted page is only reported.
+    vault.trash_page(new).unwrap();
+    vault.trash_page(id).unwrap();
+    assert_eq!(write(false).0, [0, 0, 0, 0, 1, 0]);
+    assert_eq!(list("").len(), 2);
+
+    // Never makes the vault itself: the drive may just not be there.
+    let gone = place.0.join("gone");
+    assert!(matches!(notes::write(&vault, gone.to_str().unwrap(), &[], false), Err(Error::Bad("notes_folder_gone"))));
+    assert!(matches!(notes::write(&vault, "", &[], false), Err(Error::Bad("no_notes_folder"))));
+    assert!(!gone.exists());
 }

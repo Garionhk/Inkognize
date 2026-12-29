@@ -26,6 +26,7 @@ use crate::{
     imaging::fit,
     ink::Pens,
     lines::Area,
+    notes,
     store::Vault,
 };
 
@@ -40,6 +41,8 @@ pub enum Format {
     Text,
     Svg,
     Markdown,
+    /// A ZIP with a Markdown file and a picture for every page.
+    Notes,
     Docx,
 }
 
@@ -50,6 +53,12 @@ pub struct Page {
     pub notebook: String,
     pub text: String,
     pub digest: Digest,
+    /// Local time of the photo, such as `2026-12-27T14:33:00`.
+    pub created: String,
+    /// The file of the color picture.
+    pub picture: String,
+    /// The text or what it is about is still to be read.
+    pub waiting: bool,
 }
 
 pub struct Exported {
@@ -68,6 +77,7 @@ fn failed(e: impl std::fmt::Debug) -> Error {
 pub fn export(vault: &Vault, pages: &[Page], format: Format) -> Result<Exported> {
     let (extension, mime, bytes) = match format {
         Format::Markdown => ("md", "text/markdown; charset=utf-8", markdown(pages).into_bytes()),
+        Format::Notes => ("zip", "application/zip", notes::zip(vault, pages)?),
         Format::Docx => ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", docx(pages)?),
         Format::Svg => match pages {
             [page] => ("svg", "image/svg+xml", svg(vault, page)?.into_bytes()),
@@ -409,17 +419,7 @@ fn markdown(pages: &[Page]) -> String {
         if !page.digest.summary.is_empty() {
             out += &format!("> {}\n\n", escape(&page.digest.summary));
         }
-        for block in page.text.split("\n\n").filter(|b| !b.trim().is_empty()) {
-            // Two spaces keep the line breaks of the page.
-            let lines: Vec<String> = block.lines().filter(|l| !l.trim().is_empty()).map(escape).collect();
-            out += &format!("{}\n\n", lines.join("  \n"));
-        }
-        if !page.digest.todos.is_empty() {
-            for todo in &page.digest.todos {
-                out += &format!("- [ ] {}\n", escape(todo));
-            }
-            out.push('\n');
-        }
+        out += &body(page);
         if !page.digest.keywords.is_empty() {
             out += &format!("*{}*\n\n", escape(&page.digest.keywords.join(", ")));
         }
@@ -427,14 +427,33 @@ fn markdown(pages: &[Page]) -> String {
     out
 }
 
-/// Written signs must not become formatting.
-fn escape(line: &str) -> String {
+/// The text and the to-dos.
+pub(crate) fn body(page: &Page) -> String {
+    let mut out = String::new();
+    for block in page.text.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        // Two spaces keep the line breaks of the page.
+        let lines: Vec<String> = block.lines().filter(|l| !l.trim().is_empty()).map(escape).collect();
+        out += &format!("{}\n\n", lines.join("  \n"));
+    }
+    if !page.digest.todos.is_empty() {
+        for todo in &page.digest.todos {
+            out += &format!("- [ ] {}\n", escape(todo));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Written signs must not become formatting, also not in Obsidian: `#tag`,
+/// `$math$`, `==mark==` and `%%hidden%%`.
+pub(crate) fn escape(line: &str) -> String {
     let line = line.trim();
     let mut out = String::with_capacity(line.len());
     for (i, c) in line.char_indices() {
         let start = line[..i].chars().all(|c| c.is_ascii_digit());
-        let special = matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '|' | '~')
-            || i == 0 && matches!(c, '#' | '>' | '-' | '+' | '=')
+        let special = matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '|' | '~' | '#' | '$')
+            || matches!(c, '=' | '%') && (line[..i].ends_with(c) || line[i + 1..].starts_with(c))
+            || i == 0 && matches!(c, '>' | '-' | '+' | '=')
             || i > 0 && start && matches!(c, '.' | ')');
         if special {
             out.push('\\');
@@ -507,6 +526,9 @@ mod tests {
             notebook: "A01 Garden".into(),
             text: "# 5 *big*\n- [ ] 買紙\n\n1. a_b".into(),
             digest: Digest { title: "Shelf".into(), todos: vec!["買紙".into()], ..Digest::default() },
+            created: String::new(),
+            picture: String::new(),
+            waiting: false,
         };
         let text = markdown(&[page]);
         assert_eq!(text, "# A01 Garden\n\n## A01-2 · Shelf\n\n\\# 5 \\*big\\*  \n\\- \\[ \\] 買紙\n\n1\\. a\\_b\n\n- [ ] 買紙\n\n");

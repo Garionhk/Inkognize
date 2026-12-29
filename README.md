@@ -120,6 +120,9 @@ password. Build it with `cargo build --release --bin inkognize-covers`.
   are never filed because of that alone. In a spread, the facing page also gives the page number
 - Export of pages or whole notebooks: PDF (scan, vector or typed), SVG, Markdown, Word. PDFs need a
   Chinese font on the PC, which Windows has
+- Notes for other apps: a ZIP with one Markdown file and picture per page, or written straight into an
+  Obsidian vault, by hand or every 10 minutes. Notes changed in Obsidian are never replaced. These
+  notes are not encrypted
 - Vector files keep the colors of your pens. In an SVG each pen is a group, so it can be recolored at
   once. Very light ink, such as a highlighter, is not traced
 - A trash: deleted pages and photos wait there and can be put back in their old place. Only emptying it
@@ -169,6 +172,7 @@ handwriting, so they only show that everything runs.
 | `src/digest.rs` | Titles, summaries, keywords and to-dos, without what a model invents |
 | `src/ink.rs` | Finds the pens used on a page, for colored vector files |
 | `src/export.rs` | PDF, SVG, Markdown and Word files |
+| `src/notes.rs` | One note per page for Obsidian and other apps |
 | `src/backup.rs` | Backup and restore |
 | `src/pdf.rs` | Draws the pages of uploaded PDFs |
 | `src/start.rs` | Start by double-click: folder, browser, error window |

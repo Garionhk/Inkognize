@@ -1247,7 +1247,9 @@ impl Vault {
     pub fn export_pages(&self, notebook: Option<NotebookId>, chosen: &[i64]) -> Result<Vec<Page>> {
         let db = self.db();
         let mut stmt = db.prepare(&format!(
-            "SELECT v.id, n.code, n.title, p.number || p.suffix, coalesce(t.text, ''), t.digest
+            "SELECT v.id, n.code, n.title, p.number || p.suffix, coalesce(t.text, ''), t.digest,
+                    strftime('%Y-%m-%dT%H:%M:%S', v.created, 'unixepoch', 'localtime'), v.color,
+                    coalesce(t.state IN ('queued','running') OR t.{UNSUMMED}, 0)
              FROM page_versions v LEFT JOIN texts t ON t.version = v.id
              LEFT JOIN pages p ON p.id = v.page LEFT JOIN notebooks n ON n.id = p.notebook
              WHERE v.color IS NOT NULL AND v.state <> 'discarded'
@@ -1267,9 +1269,22 @@ impl Vault {
                 notebook: format!("{code} {}", title.unwrap_or_default()).trim().into(),
                 text: r.get(4)?,
                 digest: from_json(r.get(5)?)?.unwrap_or_default(),
+                created: r.get(6)?,
+                picture: r.get(7)?,
+                waiting: r.get(8)?,
             });
         }
         Ok(out)
+    }
+
+    /// Whether this is the photo that its notebook shows, or an unsorted page.
+    pub fn is_shown(&self, id: i64) -> Result<bool> {
+        Ok(self.db().query_row(
+            "SELECT EXISTS (SELECT 1 FROM page_versions v LEFT JOIN pages p ON p.id = v.page
+             WHERE v.id = ?1 AND v.state <> 'discarded' AND (p.id IS NULL OR p.current = v.id))",
+            [id],
+            |r| r.get(0),
+        )?)
     }
 
     // ---- unsorted pages ----

@@ -1218,7 +1218,7 @@ function drawReading() {
 
 // ---------- export ----------
 
-const FORMATS = ["scan", "vector", "text", "svg", "markdown", "docx"];
+const FORMATS = ["scan", "vector", "text", "svg", "notes", "markdown", "docx"];
 
 async function exportFile(which, format) {
   let answer;
@@ -1246,9 +1246,76 @@ function exportPages(which, count, name) {
       throw e;
     }
   });
+  const result = h("div", { role: "status" });
+  const toObsidian = act(async () => {
+    result.replaceChildren(h("p", { class: "muted" }, t("export_wait")));
+    try {
+      const write = (again) => api("POST", "notes/write", { ...which, again });
+      result.replaceChildren(notesReport(await write(false), () => write(true)));
+    } catch (e) {
+      result.replaceChildren();
+      throw e;
+    }
+  });
   dialog(t("export"), h("p", {}, t(count === 1 ? "page_1" : "pages_n", { n: count })),
-    h("div", { class: "stack formats" }, FORMATS.map((f) => h("button", { class: "row", onclick: save(f) }, t(`x_${f}`), h("small", {}, t(`x_${f}_help`))))),
-    wait, h("p", { class: "muted" }, t("export_plain")));
+    h("div", { class: "stack formats" }, FORMATS.map((f) => h("button", { class: "row", onclick: save(f) }, t(`x_${f}`), h("small", {}, t(`x_${f}_help`)))),
+      h("button", { class: "row", onclick: toObsidian }, t("x_obsidian"), h("small", {}, t("x_obsidian_help")))),
+    result, wait, h("p", { class: "muted" }, t("export_plain")));
+}
+
+// ---------- Obsidian ----------
+
+/** What was written, and which notes were left alone. `again` writes new files for those. */
+function notesReport(report, again) {
+  const box = h("div", { class: "stack" });
+  const draw = (r) => {
+    const counts = ["written", "updated", "same", "waiting", "gone", "failed"].filter((k) => r[k]);
+    const names = (changed) => r.left.filter((l) => l.changed === changed).map((l) => l.label || t("q_unsorted")).join(", ");
+    box.replaceChildren(
+      ...counts.map((k) => h("p", { class: k === "failed" ? "bad" : k === "written" || k === "updated" ? "good" : "muted" }, t(`n_${k}`, { n: r[k] }))),
+      ...(counts.length || r.left.length ? [] : [h("p", { class: "muted" }, t("n_nothing"))]),
+      ...[[true, "n_changed"], [false, "n_missing"]].filter(([changed]) => names(changed)).map(([changed, key]) => h("p", { class: "notice" }, t(key, { list: names(changed) }))),
+      ...(r.left.length ? [h("button", { type: "button", onclick: act(async () => draw(await again())) }, t("n_again"))] : []));
+  };
+  draw(report);
+  return box;
+}
+
+function obsidianSettings() {
+  const box = h("div", { class: "stack" });
+  const draw = async () => {
+    const { target, found, last } = await api("GET", "notes");
+    const folder = h("input", { value: target.folder || found[0] || "", spellcheck: "false", autocomplete: "off", placeholder: t("obsidian_example") });
+    const books = state.notebooks.map((n) => [n.id, h("input", { type: "checkbox", checked: target.notebooks.includes(n.id) }), `${n.code} ${n.title}`]);
+    const auto = h("input", { type: "checkbox", checked: target.auto });
+    const save = () => api("POST", "notes", { folder: folder.value, notebooks: books.filter(([, box]) => box.checked).map(([id]) => id), auto: auto.checked });
+    const result = h("div", { role: "status" });
+    const write = (again) => api("POST", "notes/write", { again });
+    if (last?.report) result.append(notesReport(last.report, () => write(true)));
+    else if (last?.problem) result.append(h("p", { class: "bad" }, t(`e_${last.problem}`)));
+    const others = found.filter((path) => path !== folder.value);
+    box.replaceChildren(h("h2", {}, t("obsidian")), h("p", {}, t("obsidian_help")), h("p", { class: "notice" }, t("obsidian_plain")),
+      field(t("obsidian_folder"), folder, t("obsidian_folder_help")),
+      ...others.map((path) => h("button", { type: "button", class: "quiet", onclick: () => { folder.value = path; } }, path)),
+      h("fieldset", { class: "stack" }, h("legend", {}, t("obsidian_books")),
+        ...books.map(([, input, name]) => h("label", { class: "check" }, input, h("span", {}, name)))),
+      h("label", { class: "check" }, auto, h("span", {}, t("obsidian_auto"))),
+      h("div", { class: "actions" },
+        h("button", { type: "button", onclick: act(async () => { await save(); toast(t("saved")); }) }, t("save")),
+        h("button", { type: "button", onclick: act(async () => {
+          await save();
+          result.replaceChildren(h("p", { class: "muted" }, t("export_wait")));
+          try {
+            result.replaceChildren(notesReport(await write(false), () => write(true)));
+          } catch (e) {
+            result.replaceChildren();
+            throw e;
+          }
+        }) }, t("obsidian_write"))),
+      result);
+  };
+  draw().catch(() => {});
+  return box;
 }
 
 // ---------- days and search ----------
@@ -2001,7 +2068,7 @@ async function trash() {
 }
 
 async function settings() {
-  const s = await api("GET", "settings");
+  const [s] = await Promise.all([api("GET", "settings"), loadNotebooks()]);
   const pick = (name) => h("select", { name }, [...new Set([s[name], ...s.models])].map((m) => h("option", { value: m, selected: m === s[name] }, m)));
   const remote = !/^https?:\/\/(localhost|127\.|\[::1\])/.test(s.ollama_url);
   const saveOllama = act(async (event) => {
@@ -2043,6 +2110,7 @@ async function settings() {
     h("div", { class: "stack" }, h("h2", {}, t("read_all")), h("p", {}, t("read_all_help")), readingNow(),
       h("button", { onclick: act(() => readAgain({})) }, t("read_all"))),
     trashSettings(s),
+    obsidianSettings(),
     backups(),
     h("form", { class: "stack", onsubmit: savePassword }, h("h2", {}, t("security")), h("p", {}, t("lock_help")),
       h("button", { type: "button", onclick: act(async () => { await api("POST", "lock"); state.open = false; show(); }) }, t("lock_now")),

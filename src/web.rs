@@ -31,6 +31,7 @@ use crate::{
     decide::{reason, reason_with},
     error::{Error, Result},
     imaging::{self, Quad},
+    notes,
     paint::{self, Comfy, Painting, Problem},
     pdf,
     reader::Ollama,
@@ -173,6 +174,7 @@ pub fn run_reader(app: &App) {
     let mut used: Option<Ollama> = None;
     let mut last_check = Instant::now();
     let mut trash_check: Option<Instant> = None;
+    let mut notes_check: Option<Instant> = None;
     loop {
         // Someone waits for a cover, so it comes before the next page. Never
         // together with Ollama: both need the graphics card.
@@ -234,6 +236,16 @@ pub fn run_reader(app: &App) {
                     Ok(0) => {}
                     Ok(n) => println!("Deleted from the trash, since its time was over: {n}"),
                     Err(e) => eprintln!("trash: {e}"),
+                }
+            }
+            if let Some(vault) = app.current()
+                && notes_check.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+                && !vault.busy().unwrap_or(true)
+                && notes::Target::load(&vault).is_ok_and(|t| t.auto && !t.folder.is_empty())
+            {
+                notes_check = Some(Instant::now());
+                if let Err(e) = notes::write_all(&vault, false) {
+                    eprintln!("notes: {e}");
                 }
             }
         }
@@ -377,6 +389,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/times", get(times))
         .route("/api/versions/{id}/spots", post(spots))
         .route("/api/export", post(export_pages))
+        .route("/api/notes", get(notes_target).post(set_notes_target))
+        .route("/api/notes/write", post(write_notes))
         .route("/api/backups", get(backups).post(start_backup))
         .route("/api/backups/{name}", get(download_backup))
         .route("/api/restore", post(restore))
@@ -1070,6 +1084,49 @@ async fn export_pages(Open(vault): Open, Json(body): Json<Export>) -> Result<Res
         }
         let file = export::export(&vault, &pages, body.format)?;
         Ok(([(header::CONTENT_TYPE, file.mime), (header::HeaderName::from_static("x-extension"), file.extension)], file.bytes).into_response())
+    })
+    .await
+}
+
+// ---- Obsidian ----
+
+async fn notes_target(Open(vault): Open) -> Result<Json<Value>> {
+    blocking(move || {
+        let last: Value = serde_json::from_str(&vault.setting("notes_last", "null")?)?;
+        Ok(Json(json!({ "target": notes::Target::load(&vault)?, "found": notes::vaults(), "last": last })))
+    })
+    .await
+}
+
+async fn set_notes_target(Open(vault): Open, Json(mut target): Json<notes::Target>) -> Result<Json<Value>> {
+    blocking(move || {
+        target.folder = target.folder.trim().trim_matches('"').into();
+        target.save(&vault)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct WriteNotes {
+    /// Without a notebook or pages: everything that the settings say.
+    notebook: Option<i64>,
+    #[serde(default)]
+    pages: Vec<i64>,
+    #[serde(default)]
+    again: bool,
+}
+
+async fn write_notes(Open(vault): Open, Json(body): Json<WriteNotes>) -> Result<Json<notes::Report>> {
+    blocking(move || {
+        if body.notebook.is_none() && body.pages.is_empty() {
+            return Ok(Json(notes::write_all(&vault, body.again)?));
+        }
+        let pages = vault.export_pages(body.notebook, &body.pages)?;
+        if pages.is_empty() {
+            return Err(Error::Bad("nothing_to_export"));
+        }
+        Ok(Json(notes::write(&vault, &notes::Target::load(&vault)?.folder, &pages, body.again)?))
     })
     .await
 }
