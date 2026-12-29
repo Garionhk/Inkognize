@@ -13,10 +13,13 @@ use inkognize::{
     crypto::{VaultFile, hex, random},
     decide::{CodeRead, reason},
     imaging::{self, Quad, Whole},
+    import::{self, Source},
+    markdown,
     notes,
+    pad::{Ink, Item, Paper, Stroke, Tool},
     pdf,
     reader::ReadError,
-    store::{Again, Capture, Filter, Filed, JobError, Order, Stage, Taken, Vault},
+    store::{Again, Capture, Filter, Filed, JobError, NewNote, Order, Stage, Taken, Vault},
     search::Query,
     worker::{clean, find_edges, read_and_file, set_book, recheck, work_digest, work_text},
 };
@@ -927,4 +930,272 @@ fn notes_in_a_vault_follow_the_pages_but_never_replace_what_the_user_wrote() {
     assert!(matches!(notes::write(&vault, gone.to_str().unwrap(), &[], false), Err(Error::Bad("notes_folder_gone"))));
     assert!(matches!(notes::write(&vault, "", &[], false), Err(Error::Bad("no_notes_folder"))));
     assert!(!gone.exists());
+}
+
+#[test]
+fn notes_are_imported_once_with_their_pictures_and_follow_changes() {
+    let (folder, place) = (Folder::new(), Folder::new());
+    let vault = folder.vault();
+    let book = vault.add_notebook("Old notes", None).unwrap();
+    let put = |name: &str, bytes: &[u8]| {
+        let path = place.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    put("Lamp.md", b"---\ncreated: 2024-03-05T10:00:00Z\ntags: [light]\n---\n# Lamp\nA **bright** one #desk\n\n![[lamp (1).jpg|200]] ![](gone.png)\n- [ ] buy a bulb\n");
+    put("days/2024-03-04.md", "\u{feff}花園\r\nsecond line".as_bytes());
+    put("files/lamp (1).jpg", &photo(1));
+    put("files/plan.pdf", b"%PDF");
+    put("Empty.md", b"---\na: b\n---\n");
+    put("broken.md", &[0xc3, 0x28]);
+    put(".obsidian/x.md", b"no");
+    put("Inkognize/A09 X/A09-1.md", b"---\nnotebook: \"A09 X\"\npage: \"A09-1\"\n---\n\nours");
+    let run = |notebook, update| import::run(&vault, Source::folder(place.0.to_str().unwrap()).unwrap(), import::Choice { notebook, update, archived: true }).unwrap();
+    let pages = || vault.export_pages(Some(book), &[]).unwrap();
+
+    // Only a look: nothing is stored.
+    let look = run(None, false);
+    assert_eq!([look.new, look.changed, look.same, look.empty, look.ours, look.others, look.pictures], [2, 0, 0, 1, 1, 1, 1]);
+    assert_eq!((look.failed, look.without, look.titles), (vec!["broken.md".to_owned()], vec!["Lamp.md".to_owned()], vec!["Lamp".to_owned(), "2024-03-04".into()]));
+    assert!(pages().is_empty());
+
+    run(Some(book), false);
+    let [day, lamp] = &pages()[..] else { panic!("two notes, the older first") };
+    assert_eq!((&*day.label, &*day.text), ("A01-1", "花園\nsecond line"));
+    assert!(day.created.starts_with("2024-03-04T00:00"));
+    assert_eq!((&*lamp.label, &*lamp.text), ("A01-2", "A **bright** one #desk\n\n![](lamp--1-.jpg) ![](gone.png)\n- [ ] buy a bulb"));
+    assert_eq!((&*lamp.digest.title, &lamp.digest.keywords, &lamp.digest.todos), ("Lamp", &vec!["light".to_owned(), "desk".into()], &vec!["buy a bulb".to_owned()]));
+    assert_eq!(vault.read_file(&lamp.files[0].1).unwrap().1[..], photo(1));
+    assert!(vault.read_file(&vault.version_file(lamp.version, "original").unwrap()).unwrap().1.starts_with(b"---\ncreated"));
+    assert_eq!(found(&vault, "bright").len(), 1);
+    assert_eq!(vault.recent_json().unwrap(), serde_json::json!([]));
+    assert!(!vault.busy().unwrap());
+
+    // Again: nothing twice, also from a ZIP of the same files.
+    let again = run(Some(book), true);
+    assert_eq!([again.new, again.changed, again.same], [0, 0, 2]);
+    let zip = |text: &[u8]| {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("Export 1/Lamp.md", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text).unwrap();
+        Source::zip(zip.finish().unwrap().into_inner()).unwrap()
+    };
+    assert_eq!(import::run(&vault, zip(&fs::read(place.0.join("Lamp.md")).unwrap()), LOOK).unwrap().same, 1);
+    assert_eq!(import::run(&vault, zip(b"another"), LOOK).unwrap().new, 1);
+    assert!(matches!(Source::zip(b"PK no".to_vec()), Err(Error::Bad("bad_zip"))));
+
+    // Changed there: a newer version of the same page, if wanted.
+    let (day, lamp) = (day.version, lamp.version);
+    put("Lamp.md", b"A new lamp");
+    assert_eq!([run(Some(book), false).changed, pages().len()], [1, 2]);
+    assert_eq!(pages()[1].version, lamp);
+    assert_eq!(run(Some(book), true).updated, 1);
+    assert_eq!((&*pages()[1].text, pages().len()), ("A new lamp", 2));
+    assert_eq!(vault.version_json(lamp).unwrap()["versions"].as_array().unwrap().len(), 2);
+
+    // Changed here too: the user wins.
+    vault.change_note(day, "mine", &Digest::default(), &[], None).unwrap();
+    put("days/2024-03-04.md", b"theirs");
+    assert_eq!(run(Some(book), true).kept, ["days/2024-03-04.md"]);
+    assert_eq!(pages()[0].text, "mine");
+
+    // Deleted here: it stays away until the trash is emptied.
+    vault.trash_page(day).unwrap();
+    assert_eq!(run(None, true).kept.len(), 1);
+    vault.restore_page(day).unwrap();
+    assert_eq!(vault.version_json(day).unwrap()["state"], "filed");
+    for id in [day, lamp, pages()[1].version] {
+        vault.trash_page(id).unwrap();
+    }
+    vault.empty_trash(0).unwrap();
+    assert_eq!(fs::read_dir(folder.0.join("files")).unwrap().count(), 0, "with their pictures");
+    assert_eq!(run(None, false).new, 2);
+}
+
+#[test]
+fn typed_notes_live_between_photographed_pages() {
+    let (folder, place) = (Folder::new(), Folder::new());
+    let vault = folder.vault();
+    let book = vault.add_notebook("Garden", None).unwrap();
+    let add = |text: &str| {
+        let digest = markdown::digest("Plan", vec!["x".into()], text);
+        vault.add_note(&NewNote { notebook: book, replaces: None, created: None, original: text.as_bytes(), text, digest: &digest, pictures: &[], ink: None, origin: None }).unwrap()
+    };
+    snap(&vault, "a", &photo(1), None, &[read(&["A01-7"])]);
+    assert!(work_text(&vault, "m", &|_| Ok("lamp".into())).unwrap());
+    let long = format!("# Beds\n- [ ] sow 番茄\n{}", "many words to fill a page and more 很多字 ".repeat(200));
+    let [first, second] = [add(&long), add("b")];
+    let labels = || vault.export_pages(Some(book), &[]).unwrap().into_iter().map(|p| p.label).collect::<Vec<_>>();
+    assert_eq!(labels(), ["A01-7", "A01-7a", "A01-7b"]);
+
+    // Every kind of file has them, except the one that needs ink.
+    let pages = vault.export_pages(Some(book), &[]).unwrap();
+    for format in [Format::Scan, Format::Vector, Format::Text, Format::Svg, Format::Notes, Format::Markdown, Format::Docx] {
+        let bytes = export::export(&vault, &pages, format).unwrap().bytes;
+        if format == Format::Scan {
+            assert!(pdf::count(bytes.clone()).unwrap() > 3, "a long note needs several pages");
+        }
+        if format == Format::Markdown {
+            assert!(String::from_utf8(bytes).unwrap().contains("## A01-7a · Plan\n\n# Beds\n- [ ] sow 番茄\n"));
+        }
+    }
+    assert!(matches!(export::export(&vault, &pages[1..], Format::Svg), Err(Error::Bad("no_ink"))));
+    notes::write(&vault, place.0.to_str().unwrap(), &pages[2..], false).unwrap();
+    let note = fs::read_to_string(place.0.join("Inkognize/A01 Garden/A01-7b Plan.md")).unwrap();
+    assert!(note.ends_with("---\n\nb\n"), "{note}");
+
+    let nowhere = NewNote { notebook: 99, replaces: None, created: None, original: b"x", text: "x", digest: &Digest::default(), pictures: &[], ink: None, origin: None };
+    assert!(matches!(vault.add_note(&nowhere), Err(Error::NotFound)));
+
+    // Nothing here is for a photo or a model.
+    assert!(vault.set_corners(first, &Quad([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]), Whole::Yes).is_err());
+    assert_eq!(vault.read_again(&Again::Pages(vec![first, second]), true).unwrap()["pages"], 0);
+    vault.change_note(first, "- [ ] water", &markdown::digest("New", vec![], "- [ ] water"), &[], None).unwrap();
+    assert_eq!(vault.version_json(first).unwrap()["text"]["digest"]["todos"], serde_json::json!(["water"]));
+    vault.unsort(first, true, &[]).unwrap();
+    assert_eq!(vault.review_json().unwrap()[0]["typed"], true);
+}
+
+const LOOK: import::Choice = import::Choice { notebook: None, update: false, archived: true };
+
+#[test]
+fn google_keep_notes_come_from_takeout() {
+    use std::io::Write;
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let book = vault.add_notebook("Keep", None).unwrap();
+    let note = |fields: &str, created: u64, edited: u64| {
+        format!(r#"{{"color":"DEFAULT","isTrashed":false,"isPinned":false,"isArchived":false,{fields},"userEditedTimestampUsec":{edited},"createdTimestampUsec":{created}}}"#)
+    };
+    let list = |checked: bool| note(&format!(r#""title":"Shop 買","listContent":[{{"textHtml":"<p>x</p>","text":"milk","isChecked":{checked}}},{{"text":"茶","isChecked":true}}],"labels":[{{"name":"Home stuff"}}]"#), 1_700_000_000_000_000, 1);
+    let zip = |shop: String, name: &str| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let mut put = |name: &str, bytes: &[u8]| {
+            zip.start_file(format!("Takeout/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        };
+        put("archive_browser.html", b"x");
+        put(&format!("Keep/{name}.json"), shop.as_bytes());
+        put(&format!("Keep/{name}.html"), b"x");
+        put("Keep/2023.json", note(r#""title":"","textContent":"A lamp\r\nfor * me","textContentHtml":null,"attachments":[{"filePath":"18a.b.jpeg","mimetype":"image/jpeg"},{"filePath":"r.3gp","mimetype":"audio/3gpp"}],"annotations":[{"description":"","source":"WEBLINK","title":"A [site]","url":"https://a.b/c_(d)"}]"#, 1_600_000_000_000_000, 5).as_bytes());
+        put("Keep/2023.html", b"x");
+        put("Keep/18a.b.jpg", &photo(1));
+        put("Keep/r.3gp", b"sound");
+        put("Keep/Labels.txt", b"Home stuff");
+        put("Keep/gone.json", note(r#""title":"gone","textContent":"x""#, 3, 3).replace("isTrashed\":false", "isTrashed\":true").as_bytes());
+        put("Keep/old.json", note(r#""title":"Old","textContent":"kept""#, 1_500_000_000_000_000, 3).replace("isArchived\":false", "isArchived\":true").as_bytes());
+        put("Keep/nothing.json", note(r#""title":"","textContent":"""#, 9, 3).as_bytes());
+        put("Keep/bad.json", note(r#""title":7"#, 9, 3).as_bytes());
+        put("Photos/a.json", br#"{"title":"a.jpg"}"#);
+        Source::zip(zip.finish().unwrap().into_inner()).unwrap()
+    };
+    let run = |source, notebook, archived| import::run(&vault, source, import::Choice { notebook, update: true, archived }).unwrap();
+
+    let look = run(zip(list(false), "Shop"), None, true);
+    assert_eq!([look.new, look.archived, look.trashed, look.empty, look.pictures], [3, 1, 1, 1, 1]);
+    assert_eq!(look.others, 2, "the recording and what isn't from Keep");
+    assert_eq!((look.failed, look.without.len()), (vec!["Keep/bad.json".to_owned()], 0));
+
+    assert_eq!(run(zip(list(false), "Shop"), Some(book), false).stored, 2);
+    let pages = vault.export_pages(Some(book), &[]).unwrap();
+    assert_eq!(pages[0].text, "![](18a-b.jpg)\n\nA lamp\nfor * me\n\n[A  site ](<https://a.b/c_(d)>)".replace("site ]", "site]"));
+    assert_eq!((&*pages[0].digest.title, pages[0].files.len()), ("", 1));
+    assert_eq!((&*pages[1].digest.title, &*pages[1].text), ("Shop 買", "- [ ] milk\n- [x] 茶"));
+    assert_eq!((&pages[1].digest.todos, &pages[1].digest.keywords), (&vec!["milk".to_owned()], &vec!["Home stuff".to_owned()]));
+    assert!(pages[1].created.starts_with("2023-11-1"));
+
+    // A newer Takeout: the same note, also when its file has another name.
+    let again = run(zip(list(true), "Shopping"), Some(book), false);
+    assert_eq!([again.new, again.updated, again.same], [0, 1, 1]);
+    assert_eq!(vault.export_pages(Some(book), &[]).unwrap()[1].text, "- [x] milk\n- [x] 茶");
+    let last = run(zip(list(true), "Shopping"), Some(book), true);
+    assert_eq!([last.stored, last.updated, last.same], [1, 0, 2]);
+}
+
+fn ink(points: Vec<[f32; 3]>) -> Ink {
+    let strokes = if points.is_empty() { Vec::new() } else { vec![Stroke { tool: Tool::Pen, color: "#202020".into(), at: None, points }] };
+    Ink { width: 1000.0, height: 1414.0, paper: Paper::Ruled, strokes, tops: Vec::new(), items: Vec::new() }
+}
+
+#[test]
+fn a_drawn_sheet_is_a_page_that_can_be_read_and_changed() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let book = vault.add_notebook("", None).unwrap();
+    assert!(vault.add_drawing(book, &ink(vec![])).is_err());
+    assert!(vault.add_drawing(99, &ink(vec![[1.0, 1.0, 3.0]])).is_err());
+    let id = vault.add_drawing(book, &ink(vec![[100.0, 500.0, 6.0], [800.0, 900.0, 6.0]])).unwrap();
+    let page = vault.version_json(id).unwrap();
+    assert_eq!((page["ink"].as_bool(), page["typed"].as_bool(), page["ready"].as_bool()), (Some(true), Some(false), Some(true)));
+    assert_eq!(page["text"]["state"], "queued");
+    let first = vault.version_file(id, "color").unwrap();
+    assert_eq!(vault.take_text_job().unwrap().unwrap().color, first);
+
+    // The next one gets the next number, and photos leave both alone.
+    let next = vault.add_drawing(book, &ink(vec![[1.0, 1.0, 3.0]])).unwrap();
+    assert_eq!(vault.version_json(next).unwrap()["number"], 2);
+    assert!(vault.set_corners(id, &Quad([[0.0, 0.0], [0.9, 0.0], [0.9, 1.0], [0.0, 1.0]]), Whole::Yes).is_err());
+
+    let changed = ink(vec![[100.0, 100.0, 6.0], [800.0, 100.0, 6.0]]);
+    vault.change_drawing(id, &changed).unwrap();
+    assert_eq!(vault.ink(id).unwrap(), Some(changed));
+    assert_ne!(vault.version_file(id, "color").unwrap(), first);
+    assert!(vault.read_file(&first).is_err());
+    assert_eq!(vault.version_json(id).unwrap()["text"]["state"], "queued");
+
+    let pages = vault.export_pages(Some(book), &[]).unwrap();
+    let svg = export::export(&vault, &pages[..1], Format::Svg).unwrap();
+    assert!(String::from_utf8(svg.bytes).unwrap().contains("M100.0 100.0L800.0 100.0"));
+    for format in [Format::Scan, Format::Vector, Format::Text, Format::Notes, Format::Docx] {
+        assert!(!export::export(&vault, &pages, format).unwrap().bytes.is_empty());
+    }
+
+    vault.trash_page(id).unwrap();
+    vault.restore_page(id).unwrap();
+    assert_eq!(vault.version_json(id).unwrap()["number"], 1);
+    vault.trash_page(id).unwrap();
+    vault.empty_trash(0).unwrap();
+    assert!(vault.ink(id).unwrap().is_none());
+}
+
+#[test]
+fn drawings_on_a_typed_note_stay_with_it() {
+    let folder = Folder::new();
+    let vault = folder.vault();
+    let book = vault.add_notebook("", None).unwrap();
+    let picture = |name: &str| (name.to_owned(), "image/jpeg", photo(1));
+    let mut drawn = ink(vec![[100.0, 50.0, 6.0], [800.0, 50.0, 6.0]]);
+    drawn.tops = vec![0.0, 40.0];
+    drawn.strokes[0].at = Some(1);
+    drawn.items = vec![
+        Item { text: "買紙 now".into(), picture: String::new(), area: [40.0, 40.0, 200.0, 70.0], size: 17.0 },
+        Item { text: String::new(), picture: "a.jpg".into(), area: [40.0, 80.0, 400.0, 500.0], size: 0.0 },
+    ];
+    let sheet = |n: &str| (format!("~drawing-{n}.jpg"), "image/jpeg", photo(2));
+    let digest = Digest::default();
+    let text = "買紙 now\n\n![](a.jpg)\n\n![](b.jpg)";
+    let note = NewNote { notebook: book, replaces: None, created: None, original: text.as_bytes(), text, digest: &digest, pictures: &[picture("a.jpg"), picture("b.jpg"), sheet("001"), sheet("002")], ink: Some(&drawn), origin: None };
+    let id = vault.add_note(&note).unwrap();
+    let names = || vault.note_files(id).unwrap().into_iter().map(|f| f.0).collect::<Vec<_>>();
+    assert_eq!(vault.ink(id).unwrap().as_ref(), Some(&drawn));
+
+    // Other programs get the sheets as pictures.
+    let pages = vault.export_pages(Some(book), &[]).unwrap();
+    let files = export::export(&vault, &pages, Format::Notes).unwrap().bytes;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(files)).unwrap();
+    assert_eq!(zip.len(), 5);
+    let mut written = String::new();
+    std::io::Read::read_to_string(&mut zip.by_index(0).unwrap(), &mut written).unwrap();
+    assert_eq!(written.matches("![✎](pictures/").count(), 2);
+    let pdf = export::export(&vault, &pages, Format::Scan).unwrap().bytes;
+    assert_eq!(pdf::count(pdf).unwrap(), 1);
+    assert!(export::export(&vault, &pages, Format::Svg).is_ok());
+
+    // New words alone leave the drawing. A picture that the text no longer has is deleted.
+    vault.change_note(id, "買紙\n\n![](a.jpg)", &digest, &[], None).unwrap();
+    assert_eq!(names(), ["a.jpg", "~drawing-001.jpg", "~drawing-002.jpg"]);
+    // An empty drawing removes it.
+    vault.change_note(id, "買紙\n\n![](a.jpg)", &digest, &[], Some(&ink(vec![]))).unwrap();
+    assert_eq!((names(), vault.ink(id).unwrap()), (vec!["a.jpg".to_owned()], None));
 }

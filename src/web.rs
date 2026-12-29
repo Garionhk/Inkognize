@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,14 +31,17 @@ use crate::{
     crypto::{CryptoError, Recovery, VaultFile, hex, random},
     decide::{reason, reason_with},
     error::{Error, Result},
+    import::{self, Source, showable},
+    markdown,
     imaging::{self, Quad},
     notes,
+    pad::Ink,
     paint::{self, Comfy, Painting, Problem},
     pdf,
     reader::Ollama,
     search,
     digest::Digest,
-    store::{Again, Filed, Filter, Stage, Style, Taken, Vault},
+    store::{Again, Filed, Filter, NewNote, Stage, Style, Taken, Vault},
     worker,
 };
 
@@ -342,6 +346,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(|| page("text/html; charset=utf-8", include_str!("../web/index.html"))))
         .route("/app.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/app.js"))))
         .route("/text.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/text.js"))))
+        .route("/markdown.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/markdown.js"))))
+        .route("/pad.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/pad.js"))))
         .route("/viewer.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/viewer.js"))))
         .route("/dates.js", get(|| page("text/javascript; charset=utf-8", include_str!("../web/dates.js"))))
         .route("/art/{name}", get(art))
@@ -372,6 +378,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/review", get(review))
         .route("/api/versions/{id}", get(version).delete(delete_page))
         .route("/api/versions/{id}/image/{kind}", get(version_image))
+        .route("/api/versions/{id}/files/{name}", get(note_picture))
+        .route("/api/typed", post(add_note))
+        .route("/api/typed/{id}", put(change_note))
+        .route("/api/versions/{id}/ink", get(ink))
+        .route("/api/drawings", post(add_drawing))
+        .route("/api/drawings/{id}", put(change_drawing))
+        .route("/api/import/folder", post(import_folder))
+        .route("/api/import/zip", post(import_zip))
+        .route("/api/import/texts", post(import_texts))
         .route("/api/versions/{id}/file", post(file_version))
         .route("/api/versions/{id}/unsort", post(unsort))
         .route("/api/versions/{id}/discard", post(discard))
@@ -1086,6 +1101,187 @@ async fn export_pages(Open(vault): Open, Json(body): Json<Export>) -> Result<Res
         Ok(([(header::CONTENT_TYPE, file.mime), (header::HeaderName::from_static("x-extension"), file.extension)], file.bytes).into_response())
     })
     .await
+}
+
+// ---- typed notes ----
+
+#[derive(Deserialize)]
+struct TypedNote {
+    /// Only for a new one.
+    notebook: Option<i64>,
+    title: String,
+    tags: Vec<String>,
+    text: String,
+    /// Only new ones.
+    #[serde(default)]
+    pictures: Vec<NewPicture>,
+    /// The whole drawing on it. Without one, it stays as it is.
+    ink: Option<Ink>,
+}
+
+impl TypedNote {
+    fn text(&self) -> String {
+        self.text.replace("\r\n", "\n").trim_matches('\n').trim_end().into()
+    }
+
+    fn digest(&self, text: &str) -> Digest {
+        markdown::digest(self.title.trim(), self.tags.iter().map(|t| t.trim().to_owned()).collect(), text)
+    }
+}
+
+/// A picture as the browser may send it: a name without folders, and the content in Base64.
+#[derive(Deserialize)]
+struct NewPicture {
+    name: String,
+    data: String,
+}
+
+type Pictures = Vec<(String, &'static str, Vec<u8>)>;
+
+fn new_pictures(list: Vec<NewPicture>) -> Result<Pictures> {
+    list.into_iter()
+        .map(|p| {
+            let simple = p.name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) && p.name.len() <= 300;
+            if !simple || !markdown::is_picture(&p.name) {
+                return Err(Error::Bad("bad_request"));
+            }
+            let bytes = STANDARD.decode(p.data).map_err(|_| Error::Bad("bad_request"))?;
+            let (mime, bytes) = showable(bytes).ok_or(Error::Bad("unsupported_photo"))?;
+            Ok((p.name, mime, bytes))
+        })
+        .collect()
+}
+
+/// Add pictures of the sheets, for programs that only know text and pictures. Without the fonts for that the drawing is
+/// stored all the same.
+fn add_sheets(ink: Option<&Ink>, pictures: &mut Pictures, stored: impl Fn(&str) -> Option<Vec<u8>>) -> Result<()> {
+    let Some(ink) = ink else { return Ok(()) };
+    ink.check()?;
+    if ink.is_empty() {
+        return Ok(());
+    }
+    let sheets = ink.sheets(|name| {
+        let new = pictures.iter().find(|p| p.0 == name).map(|p| p.2.clone());
+        export::on_white(&new.or_else(|| stored(name))?)
+    });
+    match sheets {
+        Ok(sheets) => pictures.extend(sheets),
+        Err(Error::Bad("no_font")) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+async fn add_note(Open(vault): Open, Json(note): Json<TypedNote>) -> Result<Json<Value>> {
+    blocking(move || {
+        let text = note.text();
+        if text.is_empty() && note.title.trim().is_empty() && note.ink.as_ref().is_none_or(Ink::is_empty) {
+            return Err(Error::Bad("empty_note"));
+        }
+        let notebook = note.notebook.ok_or(Error::Bad("bad_request"))?;
+        let digest = note.digest(&text);
+        let mut pictures = new_pictures(note.pictures)?;
+        add_sheets(note.ink.as_ref(), &mut pictures, |_| None)?;
+        let id = vault.add_note(&NewNote {
+            notebook, replaces: None, created: None, original: text.as_bytes(), text: &text, digest: &digest, pictures: &pictures, ink: note.ink.as_ref(), origin: None,
+        })?;
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+async fn change_note(Open(vault): Open, Path(id): Path<i64>, Json(note): Json<TypedNote>) -> Result<Json<Value>> {
+    blocking(move || {
+        let text = note.text();
+        let digest = note.digest(&text);
+        let mut pictures = new_pictures(note.pictures)?;
+        let files = vault.note_files(id)?;
+        add_sheets(note.ink.as_ref(), &mut pictures, |name| Some(vault.read_file(&files.iter().find(|f| f.0 == name)?.1).ok()?.1.to_vec()))?;
+        vault.change_note(id, &text, &digest, &pictures, note.ink.as_ref())?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+// ---- drawings ----
+
+#[derive(Deserialize)]
+struct NewDrawing {
+    /// Only for a new one.
+    notebook: Option<i64>,
+    ink: Ink,
+}
+
+async fn ink(Open(vault): Open, Path(id): Path<i64>) -> Result<Json<Option<Ink>>> {
+    blocking(move || Ok(Json(vault.ink(id)?))).await
+}
+
+async fn add_drawing(Open(vault): Open, Json(new): Json<NewDrawing>) -> Result<Json<Value>> {
+    blocking(move || {
+        new.ink.check()?;
+        Ok(Json(json!({ "id": vault.add_drawing(new.notebook.ok_or(Error::Bad("bad_request"))?, &new.ink)? })))
+    })
+    .await
+}
+
+async fn change_drawing(Open(vault): Open, Path(id): Path<i64>, Json(new): Json<NewDrawing>) -> Result<Json<Value>> {
+    blocking(move || {
+        new.ink.check()?;
+        vault.change_drawing(id, &new.ink)?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn note_picture(Open(vault): Open, Path((id, name)): Path<(i64, String)>) -> Result<Response> {
+    image_answer(vault, move |v| v.note_files(id)?.into_iter().find(|f| f.0 == name).map(|f| f.1).ok_or(Error::NotFound)).await
+}
+
+/// Where imported notes go. Without a notebook it only tells what would happen.
+#[derive(Deserialize)]
+struct ImportTo {
+    notebook: Option<i64>,
+    /// Notes that changed since the last import become a newer version.
+    #[serde(default)]
+    update: bool,
+    /// Also the archived notes of Google Keep.
+    #[serde(default = "yes")]
+    archived: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ImportFolder {
+    folder: String,
+    #[serde(flatten)]
+    to: ImportTo,
+}
+
+#[derive(Deserialize)]
+struct ImportTexts {
+    /// Names and contents.
+    notes: Vec<(String, String)>,
+    #[serde(flatten)]
+    to: ImportTo,
+}
+
+async fn import_from(vault: Arc<Vault>, to: ImportTo, source: impl FnOnce() -> Result<Source> + Send + 'static) -> Result<Json<import::Report>> {
+    blocking(move || Ok(Json(import::run(&vault, source()?, import::Choice { notebook: to.notebook, update: to.update, archived: to.archived })?))).await
+}
+
+async fn import_folder(Open(vault): Open, Json(body): Json<ImportFolder>) -> Result<Json<import::Report>> {
+    import_from(vault, body.to, move || Source::folder(&body.folder)).await
+}
+
+async fn import_zip(Open(vault): Open, Query(to): Query<ImportTo>, body: Bytes) -> Result<Json<import::Report>> {
+    import_from(vault, to, move || Source::zip(body.to_vec())).await
+}
+
+async fn import_texts(Open(vault): Open, Json(body): Json<ImportTexts>) -> Result<Json<import::Report>> {
+    import_from(vault, body.to, move || Ok(Source::texts(body.notes))).await
 }
 
 // ---- Obsidian ----

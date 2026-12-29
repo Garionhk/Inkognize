@@ -12,6 +12,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -22,8 +23,9 @@ use crate::{
     export::Page,
     decide::{Action, CodeRead, NotebookId, Reason},
     error::{Error, Result},
-    imaging::{PaperLook, Quad, Whole},
+    imaging::{self, PaperLook, Quad, Whole},
     lines::{self, Area},
+    pad::{Ink, is_sheet},
     search::{Fit, Query},
 };
 
@@ -219,6 +221,28 @@ ALTER TABLE page_versions ADD COLUMN was TEXT;
 ALTER TABLE captures ADD COLUMN trashed INTEGER;
 ";
 
+/// Version 11: notes without a photo, the pictures in them, and where imported ones came from. The original of such a
+/// note is the Markdown file it was made from.
+const SCHEMA_11: &str = "
+ALTER TABLE page_versions ADD COLUMN typed INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE note_files (
+    version INTEGER NOT NULL REFERENCES page_versions(id),
+    name TEXT NOT NULL,
+    file TEXT NOT NULL REFERENCES files(id),
+    PRIMARY KEY (version, name)
+) WITHOUT ROWID;
+CREATE TABLE imports (
+    version INTEGER PRIMARY KEY REFERENCES page_versions(id),
+    source TEXT NOT NULL, path TEXT NOT NULL,
+    -- Of the whole file, and of the text that was made from it.
+    hash TEXT NOT NULL, text_hash TEXT NOT NULL
+);
+";
+
+/// Version 12: what was drawn in the app. On a typed note, or on a sheet of its own, whose pictures are then made from
+/// it. The original of such a sheet is the first drawing.
+const SCHEMA_12: &str = "CREATE TABLE inks (version INTEGER PRIMARY KEY REFERENCES page_versions(id), ink TEXT NOT NULL);";
+
 /// Days in the trash, unless the user chose others.
 const TRASH_DAYS: u32 = 30;
 
@@ -344,6 +368,40 @@ pub struct Known {
     pub text: String,
 }
 
+/// A note without a photo.
+pub struct NewNote<'a> {
+    pub notebook: NotebookId,
+    /// Become a newer version of this note's page.
+    pub replaces: Option<i64>,
+    /// In seconds since 1970, if it is not from now.
+    pub created: Option<i64>,
+    pub original: &'a [u8],
+    pub text: &'a str,
+    pub digest: &'a Digest,
+    /// Names as they are in the text, types and contents.
+    pub pictures: &'a [(String, &'static str, Vec<u8>)],
+    /// What was drawn on it.
+    pub ink: Option<&'a Ink>,
+    pub origin: Option<Origin>,
+}
+
+/// The file a note was imported from.
+#[derive(Clone)]
+pub struct Origin {
+    /// A folder, or `zip` or `files`.
+    pub source: String,
+    pub path: String,
+    pub hash: String,
+}
+
+/// A note that was imported before.
+pub struct Imported {
+    pub version: i64,
+    pub origin: Origin,
+    /// The user has changed or deleted it since then.
+    pub touched: bool,
+}
+
 /// What to do when the page number is already taken.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
@@ -383,7 +441,7 @@ impl Vault {
              PRAGMA foreign_keys = OFF;",
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let steps = [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8, SCHEMA_9, SCHEMA_10];
+        let steps = [SCHEMA, SCHEMA_2, SCHEMA_3, SCHEMA_4, SCHEMA_5, SCHEMA_6, SCHEMA_7, SCHEMA_8, SCHEMA_9, SCHEMA_10, SCHEMA_11, SCHEMA_12];
         let done = usize::try_from(version).ok().filter(|v| *v <= steps.len()).ok_or(Error::Bad("newer_data"))?;
         let tx = db.transaction()?;
         for step in &steps[done..] {
@@ -654,7 +712,7 @@ impl Vault {
         db.query_row("SELECT 1 FROM notebooks WHERE id = ?1", [id], |_| Ok(()))?;
         let mut stmt = db.prepare(&format!(
             "SELECT p.number, v.id, v.check_me, v.thumb IS NOT NULL,
-                    (SELECT count(*) FROM page_versions WHERE page = p.id), p.suffix
+                    (SELECT count(*) FROM page_versions WHERE page = p.id), p.suffix, v.typed
              FROM pages p JOIN page_versions v ON v.id = p.current
              WHERE p.notebook = ?1 ORDER BY {BY_NUMBER}"
         ))?;
@@ -664,7 +722,7 @@ impl Vault {
             numbers.push(number);
             Ok(json!({
                 "number": number, "suffix": r.get::<_, String>(5)?, "version": r.get::<_, i64>(1)?, "check": r.get::<_, bool>(2)?,
-                "thumb": r.get::<_, bool>(3)?, "versions": r.get::<_, i64>(4)?,
+                "thumb": r.get::<_, bool>(3)?, "versions": r.get::<_, i64>(4)?, "typed": r.get::<_, bool>(6)?,
             }))
         })?;
         let pages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -981,7 +1039,7 @@ impl Vault {
         };
         let mut stmt = db.prepare(&format!(
             "SELECT v.id, coalesce(t.text, ''), n.code, n.title, p.number, v.thumb IS NOT NULL, v.state, t.digest, v.created,
-                    p.suffix, v.check_me, (SELECT count(*) FROM page_versions WHERE page = p.id)
+                    p.suffix, v.check_me, (SELECT count(*) FROM page_versions WHERE page = p.id), v.typed
              FROM page_versions v
              LEFT JOIN texts t ON t.version = v.id
              LEFT JOIN pages p ON p.id = v.page
@@ -1011,7 +1069,7 @@ impl Vault {
             found.push(((in_text, fit), json!({
                 "id": r.get::<_, i64>(0)?, "code": code, "title": title, "number": number, "suffix": suffix,
                 "ready": r.get::<_, bool>(5)?, "state": r.get::<_, String>(6)?, "check": r.get::<_, bool>(10)?, "versions": r.get::<_, i64>(11)?,
-                "near": fit == Fit::Near, "parts": parts,
+                "typed": r.get::<_, bool>(12)?, "near": fit == Fit::Near, "parts": parts,
                 "about": digest.title, "summary": digest.summary, "todos": digest.todos, "created": r.get::<_, i64>(8)?,
             })));
         }
@@ -1248,11 +1306,12 @@ impl Vault {
         let db = self.db();
         let mut stmt = db.prepare(&format!(
             "SELECT v.id, n.code, n.title, p.number || p.suffix, coalesce(t.text, ''), t.digest,
-                    strftime('%Y-%m-%dT%H:%M:%S', v.created, 'unixepoch', 'localtime'), v.color,
-                    coalesce(t.state IN ('queued','running') OR t.{UNSUMMED}, 0)
+                    strftime('%Y-%m-%dT%H:%M:%S', v.created, 'unixepoch', 'localtime'), coalesce(v.color, ''),
+                    coalesce(t.state IN ('queued','running') OR t.{UNSUMMED}, 0), v.typed,
+                    (SELECT ink FROM inks WHERE version = v.id)
              FROM page_versions v LEFT JOIN texts t ON t.version = v.id
              LEFT JOIN pages p ON p.id = v.page LEFT JOIN notebooks n ON n.id = p.notebook
-             WHERE v.color IS NOT NULL AND v.state <> 'discarded'
+             WHERE (v.color IS NOT NULL OR v.typed) AND v.state <> 'discarded'
                AND (n.id = ?1 AND p.current = v.id OR v.id IN (SELECT value FROM json_each(?2)))
              ORDER BY n.code, {BY_NUMBER}, v.id"
         ))?;
@@ -1272,7 +1331,16 @@ impl Vault {
                 created: r.get(6)?,
                 picture: r.get(7)?,
                 waiting: r.get(8)?,
+                typed: r.get(9)?,
+                files: Vec::new(),
+                ink: from_json(r.get(10)?)?,
             });
+        }
+        drop(rows);
+        drop(stmt);
+        drop(db);
+        for page in out.iter_mut().filter(|p| p.typed) {
+            page.files = self.note_files(page.version)?;
         }
         Ok(out)
     }
@@ -1285,6 +1353,162 @@ impl Vault {
             [id],
             |r| r.get(0),
         )?)
+    }
+
+    // ---- typed notes ----
+
+    /// Store a note. In a notebook with photographed pages it goes behind the last one with a letter, such as 40a, so
+    /// that the number of the next paper page stays free.
+    pub fn add_note(&self, note: &NewNote) -> Result<i64> {
+        let keep = note.origin.as_ref().is_some_and(|o| o.source == crate::import::KEEP);
+        let mut files: Vec<(&'static str, &[u8])> = vec![(if keep { "application/json" } else { "text/markdown" }, note.original)];
+        files.extend(note.pictures.iter().map(|(_, mime, bytes)| (*mime, &bytes[..])));
+        self.with_files(&files, |tx, files| {
+            tx.query_row("SELECT 1 FROM notebooks WHERE id = ?1", [note.notebook], |_| Ok(())).optional()?.ok_or(Error::NotFound)?;
+            tx.execute(
+                "INSERT INTO captures (client_id, spread, original, created) VALUES (?1, 0, ?2, min(unixepoch(), coalesce(?3, unixepoch())))",
+                params![format!("note-{}", hex(&random::<16>())), files[0], note.created.filter(|t| *t > 0)],
+            )?;
+            let capture = tx.last_insert_rowid();
+            let page = place_note(tx, note.notebook, note.replaces)?;
+            tx.execute(
+                "INSERT INTO page_versions (capture, side, quad, found, whole, created, typed, state, page)
+                 VALUES (?1, 'single', '[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]]', 1, 'yes', (SELECT created FROM captures WHERE id = ?1), 1, 'filed', ?2)",
+                [capture, page],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute("UPDATE pages SET current = ?2 WHERE id = ?1", [page, id])?;
+            tx.execute(
+                "INSERT INTO texts (version, state, text, by_user, digest, digest_by_user) VALUES (?1, 'done', ?2, 1, ?3, 1)",
+                params![id, note.text, serde_json::to_string(note.digest)?],
+            )?;
+            for ((name, ..), file) in note.pictures.iter().zip(&files[1..]) {
+                tx.execute("INSERT INTO note_files VALUES (?1, ?2, ?3)", params![id, name, file])?;
+            }
+            set_ink(tx, id, note.ink)?;
+            if let Some(o) = &note.origin {
+                tx.execute("INSERT INTO imports VALUES (?1, ?2, ?3, ?4, ?5)", params![id, o.source, o.path, o.hash, text_hash(note.text)])?;
+            }
+            let why = if keep { "imported_keep" } else if note.origin.is_some() { "imported" } else { "typed" };
+            log(tx, id, true, "file", Some(note.notebook), None, &[crate::decide::reason(why)])?;
+            Ok(id)
+        })
+    }
+
+    /// New words from the user for a typed note, and more pictures. Pictures that the text no longer has are deleted.
+    /// `ink` is the whole drawing, with pictures of its sheets. An empty one removes it, and none leaves it alone.
+    pub fn change_note(&self, id: i64, text: &str, digest: &Digest, pictures: &[(String, &'static str, Vec<u8>)], ink: Option<&Ink>) -> Result<()> {
+        if !self.is_typed(id)? {
+            return Err(Error::Bad("bad_request"));
+        }
+        let files: Vec<(&'static str, &[u8])> = pictures.iter().map(|(_, mime, bytes)| (*mime, &bytes[..])).collect();
+        let old = self.with_files(&files, |tx, files| {
+            let before: String = tx.query_row("SELECT text FROM texts WHERE version = ?1", [id], |r| r.get(0))?;
+            let (before, now) = (crate::markdown::pictures(&before), crate::markdown::pictures(text));
+            let mut stmt = tx.prepare("SELECT name, file FROM note_files WHERE version = ?1")?;
+            let mut old: Vec<(String, String)> = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            old.retain(|(name, _)| if is_sheet(name) { ink.is_some() } else { before.contains(name) && !now.contains(name) });
+            for (name, _) in &old {
+                tx.execute("DELETE FROM note_files WHERE version = ?1 AND name = ?2", params![id, name])?;
+            }
+            for ((name, ..), file) in pictures.iter().zip(files) {
+                tx.execute("INSERT INTO note_files VALUES (?1, ?2, ?3)", params![id, name, file])?;
+            }
+            if ink.is_some() {
+                set_ink(tx, id, ink)?;
+            }
+            tx.execute("UPDATE texts SET text = ?2, digest = ?3 WHERE version = ?1", params![id, text, serde_json::to_string(digest)?])?;
+            Ok(old.into_iter().map(|f| f.1).collect::<Vec<_>>())
+        })?;
+        self.drop_files(&old);
+        Ok(())
+    }
+
+    // ---- drawings ----
+
+    /// What was drawn in the app on this page.
+    pub fn ink(&self, id: i64) -> Result<Option<Ink>> {
+        from_json(self.db().query_row("SELECT ink FROM inks WHERE version = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// Store a sheet that was drawn by hand. Its writing is read like that of a photographed page.
+    pub fn add_drawing(&self, notebook: NotebookId, ink: &Ink) -> Result<i64> {
+        let [color, contrast, thumb] = drawn_pictures(ink)?;
+        let original = serde_json::to_vec(ink)?;
+        self.with_files(&[("application/json", &original), ("image/jpeg", &color), ("image/png", &contrast), ("image/jpeg", &thumb)], |tx, files| {
+            tx.query_row("SELECT 1 FROM notebooks WHERE id = ?1", [notebook], |_| Ok(())).optional()?.ok_or(Error::NotFound)?;
+            tx.execute("INSERT INTO captures (client_id, spread, original) VALUES (?1, 0, ?2)", params![format!("draw-{}", hex(&random::<16>())), files[0]])?;
+            let capture = tx.last_insert_rowid();
+            let page = place_note(tx, notebook, None)?;
+            tx.execute(
+                "INSERT INTO page_versions (capture, side, quad, found, whole, created, color, contrast, thumb, state, page)
+                 VALUES (?1, 'single', '[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]]', 1, 'yes', (SELECT created FROM captures WHERE id = ?1), ?2, ?3, ?4, 'filed', ?5)",
+                params![capture, files[1], files[2], files[3], page],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute("UPDATE pages SET current = ?2 WHERE id = ?1", [page, id])?;
+            tx.execute("INSERT INTO texts (version) VALUES (?1)", [id])?;
+            set_ink(tx, id, Some(ink))?;
+            log(tx, id, true, "file", Some(notebook), None, &[crate::decide::reason("drawn")])?;
+            Ok(id)
+        })
+    }
+
+    /// Store changes to such a sheet. It is read again, unless the user corrected its text.
+    pub fn change_drawing(&self, id: i64, ink: &Ink) -> Result<()> {
+        if self.is_typed(id)? || self.ink(id)?.is_none() {
+            return Err(Error::Bad("bad_request"));
+        }
+        let [color, contrast, thumb] = drawn_pictures(ink)?;
+        let old = self.with_files(&[("image/jpeg", &color), ("image/png", &contrast), ("image/jpeg", &thumb)], |tx, files| {
+            let old = image_files(tx, id)?;
+            tx.execute("UPDATE page_versions SET areas = NULL, color = ?2, contrast = ?3, thumb = ?4 WHERE id = ?1", params![id, files[0], files[1], files[2]])?;
+            tx.execute("UPDATE texts SET state = 'queued', attempts = 0, run_after = 0, error = NULL WHERE version = ?1 AND NOT by_user", [id])?;
+            set_ink(tx, id, Some(ink))?;
+            Ok(old)
+        })?;
+        self.drop_files(&old);
+        Ok(())
+    }
+
+    pub fn is_typed(&self, id: i64) -> Result<bool> {
+        Ok(self.db().query_row("SELECT typed FROM page_versions WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
+    /// The pictures in a typed note: their names and files.
+    pub fn note_files(&self, id: i64) -> Result<Vec<(String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT name, file FROM note_files WHERE version = ?1 ORDER BY name")?;
+        Ok(stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Everything that was imported and is still there, also in the trash. The last import comes last.
+    pub fn imported(&self) -> Result<Vec<Imported>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT i.version, i.source, i.path, i.hash, i.text_hash, t.text, v.state = 'discarded' OR EXISTS (SELECT 1 FROM inks WHERE version = v.id)
+             FROM imports i JOIN page_versions v ON v.id = i.version JOIN texts t ON t.version = i.version ORDER BY i.version",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let changed = r.get::<_, String>(4)? != text_hash(&r.get::<_, String>(5)?);
+            Ok(Imported {
+                version: r.get(0)?,
+                origin: Origin { source: r.get(1)?, path: r.get(2)?, hash: r.get(3)? },
+                touched: changed || r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Seconds since 1970 for a time that someone wrote, such as `2026-12-27 14:33`. Without a zone it is local.
+    pub fn seconds(&self, time: &str) -> Result<Option<i64>> {
+        let time = time.trim();
+        let zone = time.ends_with(['Z', 'z']) || time.get(10..).is_some_and(|t| t.contains(['+', '-']));
+        // Only dates: SQLite would also take "now" and plain numbers.
+        if !time.get(..5).is_some_and(|y| y.ends_with('-') && y[..4].bytes().all(|b| b.is_ascii_digit())) {
+            return Ok(None);
+        }
+        Ok(self.db().query_row(if zone { "SELECT unixepoch(?1)" } else { "SELECT unixepoch(?1, 'utc')" }, [time], |r| r.get(0))?)
     }
 
     // ---- unsorted pages ----
@@ -1359,7 +1583,7 @@ impl Vault {
         Ok(self.db().query_row(
             "SELECT p.notebook FROM captures me JOIN captures c ON c.id <> me.id AND abs(c.created - me.created) <= 600
              JOIN page_versions v ON v.capture = c.id JOIN pages p ON p.id = v.page JOIN notebooks n ON n.id = p.notebook
-             WHERE me.id = ?1 AND n.archived = 0 ORDER BY abs(c.id - me.id), c.id LIMIT 1",
+             WHERE me.id = ?1 AND n.archived = 0 AND NOT v.typed AND v.id NOT IN (SELECT version FROM inks) ORDER BY abs(c.id - me.id), c.id LIMIT 1",
             [capture],
             |r| r.get(0),
         ).optional()?)
@@ -1421,7 +1645,8 @@ impl Vault {
         let db = self.db();
         let mut stmt = db.prepare(&format!(
             "SELECT v.id, v.state, v.side, v.check_me, v.question, v.thumb IS NOT NULL, v.created, n.id, n.code, n.title,
-                    p.number, d.reasons, d.by_user, p.current = v.id, v.quad, v.code_read, v.whole, p.suffix, v.trashed, v.was
+                    p.number, d.reasons, d.by_user, p.current = v.id, v.quad, v.code_read, v.whole, p.suffix, v.trashed, v.was,
+                    v.typed, (SELECT digest ->> 'title' FROM texts WHERE version = v.id), EXISTS (SELECT 1 FROM inks WHERE version = v.id)
              FROM page_versions v
              LEFT JOIN pages p ON p.id = v.page
              LEFT JOIN notebooks n ON n.id = p.notebook
@@ -1443,6 +1668,7 @@ impl Vault {
                 "quad": parsed(r, 14)?, "read": parsed(r, 15)?,
                 "whole": r.get::<_, Option<String>>(16)?,
                 "trashed": r.get::<_, Option<i64>>(18)?, "was": parsed(r, 19)?,
+                "typed": r.get::<_, bool>(20)?, "about": r.get::<_, Option<String>>(21)?, "ink": r.get::<_, bool>(22)?,
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1603,7 +1829,7 @@ impl Vault {
     pub fn restore_page(&self, id: i64) -> Result<()> {
         self.atomic(|tx| {
             let (trashed, was, ready): (bool, Option<String>, bool) = tx.query_row(
-                "SELECT trashed IS NOT NULL, was, color IS NOT NULL FROM page_versions WHERE id = ?1",
+                "SELECT trashed IS NOT NULL, was, color IS NOT NULL OR typed FROM page_versions WHERE id = ?1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
@@ -1702,6 +1928,9 @@ impl Vault {
                 files.extend(image_files(tx, *id)?);
                 tx.execute("DELETE FROM decisions WHERE version = ?1", [id])?;
                 tx.execute("DELETE FROM texts WHERE version = ?1", [id])?;
+                tx.execute("DELETE FROM note_files WHERE version = ?1", [id])?;
+                tx.execute("DELETE FROM inks WHERE version = ?1", [id])?;
+                tx.execute("DELETE FROM imports WHERE version = ?1", [id])?;
                 tx.execute("DELETE FROM page_versions WHERE id = ?1", [id])?;
             }
             let captures: std::collections::BTreeSet<i64> = pages.iter().chain(&photos).map(|p| p.1).collect();
@@ -1772,6 +2001,10 @@ fn page_seconds(db: &Connection, model: &str) -> Result<(f64, bool)> {
     Ok((average.unwrap_or(FIRST_GUESS), average.is_some()))
 }
 
+fn text_hash(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
 fn next_code(db: &Connection) -> Result<NotebookCode> {
     let mut stmt = db.prepare("SELECT code FROM notebooks")?;
     let used = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
@@ -1787,7 +2020,8 @@ fn bend_json(cut: &Cut) -> Result<Option<String>> {
 
 /// Cut a page out of its photo anew. Returns the files that are outdated.
 fn recut(tx: &Transaction, id: i64, side: &str, cut: &Cut, whole: Whole) -> Result<Vec<String>> {
-    if !cut.quad.is_sane() {
+    // Nothing can be cut out of what was made in the app.
+    if !cut.quad.is_sane() || tx.query_row("SELECT typed OR id IN (SELECT version FROM inks) FROM page_versions WHERE id = ?1", [id], |r| r.get(0))? {
         return Err(Error::Bad("bad_corners"));
     }
     let old = image_files(tx, id)?;
@@ -1812,7 +2046,9 @@ fn image_files(tx: &Transaction, id: i64) -> Result<Vec<String>> {
         [id],
         |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
     )?;
-    Ok(files.into_iter().flatten().collect())
+    let mut stmt = tx.prepare("SELECT file FROM note_files WHERE version = ?1")?;
+    let pictures = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(files.into_iter().flatten().chain(pictures).collect())
 }
 
 /// Remove a photo that has no pages left. Returns its file, if nothing else
@@ -1826,6 +2062,45 @@ fn remove_capture(tx: &Transaction, capture: i64) -> Result<Vec<String>> {
     tx.execute("DELETE FROM captures WHERE id = ?1", [capture])?;
     let shared: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM captures WHERE original = ?1)", [&original], |r| r.get(0))?;
     Ok(if shared { Vec::new() } else { vec![original] })
+}
+
+/// The page for a note that was made in the app: that of the older version, or a new one at the back.
+fn place_note(tx: &Transaction, notebook: NotebookId, replaces: Option<i64>) -> Result<i64> {
+    if let Some(old) = replaces
+        && let Some(page) = tx.query_row("SELECT page FROM page_versions WHERE id = ?1", [old], |r| r.get(0)).optional()?.flatten()
+    {
+        return Ok(page);
+    }
+    let (last, paper): (u32, bool) = tx.query_row(
+        "SELECT coalesce(max(p.number), 0), coalesce(max(NOT v.typed AND v.id NOT IN (SELECT version FROM inks)), 0)
+         FROM pages p JOIN page_versions v ON v.id = p.current WHERE p.notebook = ?1",
+        [notebook],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let number = if paper { last } else { last + 1 };
+    let suffix = free_suffix(tx, notebook, number)?;
+    tx.execute("INSERT INTO pages (notebook, number, suffix) VALUES (?1, ?2, ?3)", params![notebook, number, suffix])?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn set_ink(tx: &Transaction, id: i64, ink: Option<&Ink>) -> Result<()> {
+    match ink.filter(|i| !i.is_empty()) {
+        Some(ink) => tx.execute("INSERT OR REPLACE INTO inks VALUES (?1, ?2)", params![id, serde_json::to_string(ink)?])?,
+        None => tx.execute("DELETE FROM inks WHERE version = ?1", [id])?,
+    };
+    Ok(())
+}
+
+/// The pictures that a photographed page has, for a drawn sheet: in color, in black and white, and small.
+fn drawn_pictures(ink: &Ink) -> Result<[Vec<u8>; 3]> {
+    if ink.is_empty() {
+        return Err(Error::Bad("empty_drawing"));
+    }
+    let picture = ink.picture()?;
+    let thumb = imaging::thumbnail(&picture, 420);
+    let mut contrast = std::io::Cursor::new(Vec::new());
+    ink.black()?.write_to(&mut contrast, image::ImageFormat::Png).map_err(|e| Error::Internal(e.to_string()))?;
+    Ok([imaging::jpeg(&picture.into(), 90), contrast.into_inner(), thumb])
 }
 
 /// The first of "", "a" to "z", "aa" and so on that no page with this number has.

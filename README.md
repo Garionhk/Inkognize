@@ -123,6 +123,16 @@ password. Build it with `cargo build --release --bin inkognize-covers`.
 - Notes for other apps: a ZIP with one Markdown file and picture per page, or written straight into an
   Obsidian vault, by hand or every 10 minutes. Notes changed in Obsidian are never replaced. These
   notes are not encrypted
+- Notes typed in the app, in Markdown, between the photographed pages of a notebook, with pictures
+- Drawing on typed notes and their pictures with a pen, a finger or the mouse. A drawing stays with its
+  paragraph or picture when the text changes. Other apps get the drawn pages as pictures
+- Blank sheets for drawing by hand: ruled, plain, squared or dotted. Their handwriting is read like that
+  of photographed pages
+- Import of Google Keep notes from the ZIP of Google Takeout: text, checklists, labels, links and
+  pictures. The trash is left out, archived notes if you want. Recordings and bold text are not imported
+- Import of Markdown notes and their pictures from Obsidian, Joplin, Notion, Logseq or Apple Notes: a
+  folder on the PC, a ZIP or single files. The app first shows what it found. Importing again adds no
+  copies; notes that changed in the other app become a newer version. PDFs and other files are left out
 - Vector files keep the colors of your pens. In an SVG each pen is a group, so it can be recolored at
   once. Very light ink, such as a highlighter, is not traced
 - A trash: deleted pages and photos wait there and can be put back in their old place. Only emptying it
@@ -172,6 +182,8 @@ handwriting, so they only show that everything runs.
 | `src/digest.rs` | Titles, summaries, keywords and to-dos, without what a model invents |
 | `src/ink.rs` | Finds the pens used on a page, for colored vector files |
 | `src/export.rs` | PDF, SVG, Markdown and Word files |
+| `src/import.rs`, `src/markdown.rs` | Notes from other apps and Google Keep, and what their Markdown means |
+| `src/pad.rs` | What was drawn in the app, as PDF, SVG and pictures |
 | `src/notes.rs` | One note per page for Obsidian and other apps |
 | `src/backup.rs` | Backup and restore |
 | `src/pdf.rs` | Draws the pages of uploaded PDFs |

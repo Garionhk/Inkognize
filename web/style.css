@@ -544,6 +544,7 @@ dialog header { display: flex; justify-content: space-between; align-items: cent
   .chips > * , .chips > *:hover { border-color: var(--banner); background: var(--banner); color: var(--title); }
   .leaves { flex: 1; display: grid; grid-template-columns: minmax(340px, 42fr) minmax(0, 58fr); }
   /* The dates take a third. One page and its writing share the space. */
+  .typing .leaves { grid-template-columns: minmax(0, 64fr) minmax(280px, 36fr); }
   .book:not(.page) .leaves { grid-template-columns: minmax(250px, 1fr) minmax(0, 2fr); }
   .leaf { padding: 24px 44px 28px; }
   .book:not(.page) .leaf.left { padding-inline: 26px; }
@@ -583,4 +584,74 @@ dialog header { display: flex; justify-content: space-between; align-items: cent
 @media print {
   #nav, button, h1, .settings > :not(.print), #toast { display: none !important; }
   body { padding: 0; }
+}
+
+/* Typed notes */
+.blank.typed { overflow: hidden; padding: 7% 8%; background: var(--sheet); font-size: .58rem; font-style: normal; line-height: 1.35; color: var(--soft); white-space: pre-line; overflow-wrap: anywhere; }
+.blank.typed b { display: block; margin-bottom: 3px; font-weight: 600; color: var(--ink); }
+.paper { display: grid; gap: 14px; align-content: start; min-height: 55vh; padding: clamp(18px, 4vw, 44px); background: var(--sheet); border-radius: 4px; box-shadow: 0 4px 18px var(--lift); overflow-wrap: anywhere; }
+.paper > * { min-width: 0; max-width: 68ch; }
+.paper h1 { font-size: 1.7rem; }
+.paper h2 { margin-top: 8px; font-size: 1.35rem; }
+.paper h3, .paper h4, .paper h5, .paper h6 { margin: 4px 0 0; font-size: 1.1rem; font-weight: 600; }
+.paper strong { font-weight: 700; }
+.paper :is(ul, ol) { display: block; margin: 0; padding-left: 1.4em; }
+.paper li { margin: 3px 0; }
+.paper li.task { display: flex; gap: 9px; align-items: flex-start; margin-left: -1.4em; list-style: none; }
+.paper li.task input { flex: none; width: 18px; min-height: 18px; margin: 4px 0 0; }
+.paper img { border-radius: 4px; max-height: 80vh; }
+.paper blockquote { margin: 0; padding-left: 14px; border-left: 3px solid var(--line); color: var(--soft); }
+.paper pre { margin: 0; padding: 12px 14px; overflow-x: auto; background: var(--tint); border-radius: var(--round); }
+.paper code { font: .9em/1.45 ui-monospace, Consolas, Menlo, monospace; }
+.paper hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--line); }
+.wide-table { overflow-x: auto; }
+.paper table { border-collapse: collapse; }
+.paper :is(th, td) { padding: 6px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.typing .stack { justify-items: stretch; }
+.typing .actions { justify-self: start; }
+.typing textarea { min-height: 45vh; line-height: 1.55; }
+.typing .write > input:first-child { font-size: 1.3rem; }
+.tags { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--soft); }
+
+/* Drawing by hand */
+.inked { position: relative; width: 100%; max-width: 780px; overflow: hidden; background: #fff; border-radius: 4px; box-shadow: 0 4px 18px var(--lift); }
+.inked-sheet { position: absolute; left: 0; top: 0; width: 520px; transform-origin: 0 0; }
+.inked-sheet svg { position: absolute; left: 0; top: 0; pointer-events: none; }
+/* The same letters and widths on every device, so that drawings stay on their words. */
+.paper.fixed { color-scheme: light; width: 520px; min-height: 735px; padding: 30px; background: #fff; color: #211d1d; border-radius: 0; box-shadow: none; font: 17px/27px Arial, Helvetica, "Liberation Sans", Arimo, Roboto, "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif; }
+.paper.fixed :is(h1, h2, h3, h4, h5, h6) { text-wrap: wrap; }
+.paper.fixed img { max-height: 620px; }
+.preview { width: 100%; }
+.preview.off { height: 0; overflow: hidden; visibility: hidden; }
+.strip { display: flex; flex-wrap: wrap; gap: 10px; }
+.strip:empty { display: none; }
+.strip figure { position: relative; margin: 0; }
+.strip img { width: 92px; height: 92px; object-fit: cover; border: 1px solid var(--line); border-radius: var(--round); }
+.strip .round { position: absolute; top: -8px; right: -8px; width: 32px; height: 32px; background: var(--sheet); box-shadow: 0 1px 5px var(--lift); }
+.strip .round::after { content: ""; position: absolute; inset: -6px; }
+body:has(.pad) { overflow: hidden; }
+.pad { position: fixed; inset: 0; z-index: 6; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--ground); overscroll-behavior: contain; }
+.pad > header { display: flex; align-items: center; gap: 4px; padding: 6px 10px; padding-top: max(6px, env(safe-area-inset-top)); background: var(--sheet); border-bottom: 1px solid var(--line); }
+.pad > header strong { flex: 1; min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pad > header .primary { margin-left: 6px; }
+.pad-zoom { display: inline-flex; gap: 4px; }
+.pad-stage { position: relative; overflow: hidden; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.pad-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.pad-sheet { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: #fff; box-shadow: 0 4px 18px var(--lift); pointer-events: none; }
+.pad-tools { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px 22px; padding: 6px 10px max(6px, env(safe-area-inset-bottom)); background: var(--sheet); border-top: 1px solid var(--line); }
+.pad-tools > div { display: flex; }
+.pad-tools select { width: auto; min-height: 44px; }
+.pad-tools [aria-pressed="true"] { background: var(--ink); color: var(--sheet); }
+.pad-tools .swatch[aria-pressed="true"] { background: var(--tint); box-shadow: inset 0 0 0 2px var(--ink); }
+.swatch i { width: 24px; height: 24px; border-radius: 50%; box-shadow: 0 0 0 1px var(--line); }
+.swatch.size i { background: var(--ink); box-shadow: none; }
+@media (any-pointer: fine) and (not (any-pointer: coarse)) { .touch-only { display: none; } }
+@media (max-width: 859px) {
+  .making { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .making a.button { padding-inline: 8px; }
+}
+@media (max-width: 600px) {
+  .pad-zoom, .pad > header .wide-only { display: none; }
+  .pad-tools { gap: 2px 6px; padding-inline: 4px; }
+  .pad-tools .round { width: 42px; height: 42px; }
 }

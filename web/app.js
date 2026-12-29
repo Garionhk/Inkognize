@@ -1,5 +1,7 @@
 import * as camera from "/camera.js";
 import { fromIso, iso, plusDays, readDates, wholeMonth, wholeWeek } from "/dates.js";
+import { markdown } from "/markdown.js";
+import { drawOn, follow as moveInk, inkOf, notePaper, pad, PAPERS } from "/pad.js";
 import { language, setLanguage, t } from "/text.js";
 import { swipes, zoomable } from "/viewer.js";
 
@@ -93,6 +95,10 @@ function look(el, values) {
 }
 
 const ICONS = {
+  text: ["M5 5.500h14M12 5.500V19M9 19h6"],
+  pen: ["M4 20l1.2-4.6L16.4 4.2a2 2 0 0 1 2.8 0l.6.6a2 2 0 0 1 0 2.8L8.6 18.8z", "m14.5 6.2 3.4 3.4"], marker: ["M8.5 14.5 16 4.5l4 3-7.500 10z", "M8.500 14.5 7 18.500l4 .5 1.500-1.500", "M4 21h8"],
+  eraser: ["m4 14.500 9-9a1.800 1.800 0 0 1 2.500 0l4 4a1.800 1.800 0 0 1 0 2.500L13 18.500H8z", "m8.500 10 6.500 6.500", "M8 21h12"], undo: ["M8.500 5 4 9.500 8.500 14", "M4 9.500h10a5 5 0 0 1 0 10h-4"], redo: ["m15.500 5 4.500 4.500-4.500 4.500", "M20 9.500H10a5 5 0 0 0 0 10h4"],
+  finger: ["M9 11.500V5a1.700 1.700 0 0 1 3.400 0v6l5 1.200a2 2 0 0 1 1.500 2.300l-.9 5.500h-7.500l-4.700-5.500a1.500 1.500 0 0 1 2.200-2z"], picture: ["M3.500 5h17v14h-17z", "m4 16.500 5-5 4 4 2.500-2.500 4.500 4.500", "M15 9.200h.01"],
   search: ["M4.5 11a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0-13 0", "m16 16 4.5 4.5"],
   camera: ["M3.5 7.5h4l1.6-2.5h5.8l1.6 2.5h4v11.5h-17z", "M8.4 13a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0"],
   settings: ["M4 7h9M18 7h2M4 17h2M11 17h9", "M13.1 7a2.4 2.4 0 1 0 4.8 0a2.4 2.4 0 1 0-4.8 0", "M6.1 17a2.4 2.4 0 1 0 4.8 0a2.4 2.4 0 1 0-4.8 0"],
@@ -198,7 +204,7 @@ const peek = {
   },
   show(at, p) {
     this.hide();
-    const opening = (p.parts ?? []).map(([text]) => text).join("").trim();
+    const opening = openingOf(p);
     const title = p.about || opening.split("\n")[0].slice(0, 70);
     this.box = h("div", { class: "peek", role: "tooltip" },
       h("div", { class: "head" }, p.code ? tag(pageLabel(p), p.check ? "unsure" : "") : h("span", { class: "muted" }, t("not_filed")),
@@ -237,9 +243,22 @@ const peek = {
 document.addEventListener("pointerdown", () => peek.hide(), true);
 document.addEventListener("scroll", () => peek.hide(), { capture: true, passive: true });
 
+/** The first words of a page, without the signs that Markdown has. */
+function openingOf(p) {
+  const words = (p.parts ?? []).map(([text]) => text).join("").trim();
+  return p.typed ? words.replace(/(?<!!)\[([^\]]+)\]\((?:<[^>]*>|[^)]*)\)/g, "$1").replace(/!\[[^\]]*\]\([^)]*\)|\[\[|\]\]|\*\*|==|`|^\s*(#+|>)\s/gm, "").trim() : words;
+}
+
+/** The small picture of a page. A typed note shows its first words instead. */
+function thumb(p) {
+  if (p.ready) return h("img", { src: imageUrl(p.id, "thumb"), alt: "", loading: "lazy", draggable: "false" });
+  if (!p.typed) return h("i", { class: "blank" });
+  return h("i", { class: "blank typed", "aria-hidden": "true" }, h("b", {}, p.about || ""), openingOf(p).slice(0, 160));
+}
+
 /** A page as a small picture. */
 const tile = (p, words, day) => peek.on(h("a", { class: "tile", href: `#/page/${p.id}`, "data-id": String(p.id), draggable: "false" },
-  p.ready ? h("img", { src: imageUrl(p.id, "thumb"), alt: "", loading: "lazy", draggable: "false" }) : h("i", { class: "blank" }),
+  thumb(p),
   h("span", { class: p.check ? "bad" : "" }, words, p.versions > 1 && ` ×${p.versions}`, day && h("small", {}, day))), p);
 
 // ---------- state and navigation ----------
@@ -250,6 +269,8 @@ let spread = localStorage.getItem("spread") === "1";
 let refresh = null; // Updates the current screen, if it can.
 let turnPages = null; // Goes to the next page (1) or the one before (-1), on the screen with one page.
 let trail = null; // The list a page was opened from: its pages in order, and its address.
+let unsaved = null; // The address of a screen with words that are not saved yet.
+let held = null; // A screen with such words, while the app is locked.
 let screenWords = null; // Takes the words from the search box at the top, on the screen with the days.
 
 async function loadState(options) {
@@ -273,9 +294,9 @@ async function loadNotebooks(options) {
 const active = () => state.notebooks.filter((n) => !n.archived);
 const notebook = (id) => state.notebooks.find((n) => n.id === id);
 
-const screens = { notebooks: shelf, days, review, settings, capture, trash, search: days };
+const screens = { notebooks: shelf, days, review, settings, capture, trash, import: importNotes, search: days };
 /** Where a screen without its own place in the navigation belongs. */
-const PLACE = { "": "notebooks", notebook: "notebooks", page: "notebooks", search: "days", trash: "settings" };
+const PLACE = { "": "notebooks", notebook: "notebooks", page: "notebooks", write: "notebooks", draw: "notebooks", redraw: "notebooks", search: "days", trash: "settings", import: "settings" };
 const address = () => location.hash.slice(2).split("/");
 
 /** Built once, then only updated: the search box must keep its focus and its words. */
@@ -320,6 +341,10 @@ let turn = 0;
 async function show() {
   if (state.online && state.open) state.lost = 0;
   const mine = ++turn;
+  const closed = !state.online || !state.ready || !state.open;
+  // What isn't saved yet waits in memory while the app is locked or the server is away.
+  if (closed && unsaved) held = { address: unsaved, nodes: [...main.childNodes], style: main.className };
+  unsaved = null;
   camera.stop();
   refresh = null;
   screenWords = null;
@@ -332,6 +357,16 @@ async function show() {
   document.body.classList.toggle("closed", !state.open || !state.online);
   document.body.classList.toggle("camera", state.online && state.open && address()[0] === "capture");
   const [name, id] = address();
+  if (held && !closed) {
+    const { address: there, nodes, style } = held;
+    held = null;
+    if (there === location.hash) {
+      main.replaceChildren(...nodes);
+      main.className = style;
+      unsaved = there;
+      return;
+    }
+  }
   let view;
   try {
     if (!state.online) view = serverOff();
@@ -339,6 +374,9 @@ async function show() {
     else if (!state.open) view = unlock();
     else if (name === "notebook") view = await notebookPages(Number(id));
     else if (name === "page") view = await pageView(Number(id));
+    else if (name === "write") view = await writeNote(Number(id));
+    else if (name === "draw") view = await drawSheet(Number(id));
+    else if (name === "redraw") view = await drawSheet(null, Number(id));
     else view = await (screens[name] ?? shelf)();
   } catch (e) {
     if (!(e instanceof ApiError)) console.error(e);
@@ -761,12 +799,12 @@ function problem(key) {
 }
 
 /** Move a page or photo to the trash. It can be put back, so nothing is asked. */
-function deleteButton(path, done) {
+function deleteButton(path, done, words = "delete_photo") {
   return h("button", { class: "quiet bad", onclick: act(async () => {
     await api("DELETE", path);
     toast(t("trashed"));
     await done();
-  }) }, t("delete_photo"));
+  }) }, t(words));
 }
 
 // ---------- choosing and filing ----------
@@ -869,13 +907,16 @@ async function fileAs(id, notebookId, number, done) {
   const box = dialog(t("q_taken", { n: number }), taken(id, answer.taken, notebookId, number, () => { box.close(); done(); }));
 }
 
+/** The picture of a page, or a link to it if it is a typed note. */
+const photoOf = (id) => h("img", { src: imageUrl(id, "color"), alt: "", onerror: (e) => e.currentTarget.replaceWith(h("a", { href: `#/page/${id}` }, t("typed_note"))) });
+
 function taken(id, existing, notebookId, number, done) {
   const other = numberInput(null);
   other.required = true;
   return h("div", { class: "stack" },
     h("div", { class: "pair" },
-      h("figure", {}, h("img", { src: imageUrl(existing, "color"), alt: "" }), h("figcaption", {}, t("already_there"))),
-      h("figure", {}, h("img", { src: imageUrl(id, "color"), alt: "" }), h("figcaption", {}, t("new_photo")))),
+      h("figure", {}, photoOf(existing), h("figcaption", {}, t("already_there"))),
+      h("figure", {}, photoOf(id), h("figcaption", {}, t("new_photo")))),
     h("div", { class: "actions" },
       h("button", { class: "primary", onclick: act(async () => { await api("POST", `versions/${id}/file`, { notebook: notebookId, number, keep_both: true }); done(); }) }, t("keep_both")),
       h("button", { onclick: act(async () => { await api("POST", `versions/${id}/file`, { notebook: notebookId, number, new_version: true }); done(); }) }, t("as_version")),
@@ -934,7 +975,7 @@ function question(p, gone) {
     if (!main.querySelector(".question")) show();
   };
   const body = ask(p, done);
-  if (p.question?.kind !== "taken" || p.state === "filed") card.append(h("a", { class: "photo", href: `#/page/${p.id}` }, p.ready && h("img", { src: imageUrl(p.id, "color"), alt: "", loading: "lazy" })));
+  if (p.question?.kind !== "taken" || p.state === "filed") card.append(h("a", { class: "photo", href: `#/page/${p.id}` }, p.ready ? h("img", { src: imageUrl(p.id, "color"), alt: "", loading: "lazy" }) : p.typed && thumb(p)));
   card.append(body);
   return card;
 }
@@ -1164,18 +1205,23 @@ async function notebookPages(id) {
   const find = finder(id);
   const chips = [
     h("button", { onclick: () => notebookForm(n) }, t("design_cover")),
+    !n.archived && h("a", { class: "button", href: `#/write/${id}` }, t("write_note")),
+    !n.archived && h("a", { class: "button", href: `#/draw/${id}` }, t("draw_sheet")),
     pages.length > 0 && h("button", { onclick: () => find.choose(new Set()) }, t("choose_pages")),
     pages.length > 0 && h("button", { onclick: () => exportPages({ notebook: id }, pages.length, `${n.code} ${n.title}`.trim()) }, t("export")),
   ];
+  // On a phone the other buttons are in the menu.
+  const making = !n.archived && h("div", { class: "making phone" }, h("a", { class: "button", href: `#/write/${id}` }, icon("text"), t("write_note")), h("a", { class: "button", href: `#/draw/${id}` }, icon("pen"), t("draw_sheet")));
   const notes = h("div", { class: "stack notes" },
     h("p", { class: "note" }, tag(n.code), " ", countPages(pages.length), ranges && `. ${t("missing", { list: ranges })}`),
-    !n.paper && h("p", { class: "notice" }, t("paper_missing")), readingNow(),
+    !n.paper && !(pages.length && pages.every((p) => p.typed || p.ink)) && h("p", { class: "notice" }, t("paper_missing")), readingNow(),
     h("div", { class: "actions for-menu" },
+      pages.length > 0 && !n.archived && h("a", { class: "button quiet", href: `#/import/${id}` }, t("import")),
       pages.length > 0 && h("button", { class: "quiet", onclick: act(() => readAgain({ notebook: id })) }, t("read_notebook")),
       h("button", { class: "quiet", onclick: act(async () => { await api("PATCH", `notebooks/${id}`, { archived: !n.archived }); show(); }) }, t(n.archived ? "unarchive" : "archive"))));
   const view = pages.length
-    ? book(n, chips, [wideScreen.matches && find.controls, notes], [find.tools, find.bar, find.top, !wideScreen.matches && find.controls, find.list])
-    : book(n, chips, notes, h("div", { class: "empty" }, h("h2", {}, t("notebook_empty")), !n.archived && h("button", { class: "primary", onclick: () => { batch = n; location.hash = "#/capture"; } }, t("capture_into"))));
+    ? book(n, chips, [wideScreen.matches && find.controls, notes], [making, find.tools, find.bar, find.top, !wideScreen.matches && find.controls, find.list])
+    : book(n, chips, notes, h("div", { class: "empty" }, h("h2", {}, t("notebook_empty")), !n.archived && h("button", { class: "primary", onclick: () => { batch = n; location.hash = "#/capture"; } }, t("capture_into")), !n.archived && h("div", { class: "actions" }, h("a", { class: "button", href: `#/write/${id}` }, t("write_note")), h("a", { class: "button", href: `#/draw/${id}` }, t("draw_sheet")), h("a", { class: "button", href: `#/import/${id}` }, t("import")))));
   if (pages.length) view.addEventListener("shown", find.start);
   return view;
 }
@@ -1361,7 +1407,7 @@ function spanOfDays(from, to) {
 
 /** One page in a list. */
 function entry(p, { time, date, book } = {}) {
-  const opening = p.parts.map(([text]) => text).join("").trim();
+  const opening = openingOf(p);
   const made = new Date(p.created * 1000);
   const n = book && state.notebooks.find((n) => n.code === p.code);
   const facts = [
@@ -1371,7 +1417,7 @@ function entry(p, { time, date, book } = {}) {
   ].filter(Boolean).join(" · ");
   const hits = p.parts.some(([, hit]) => hit);
   return h("a", { class: "entry", href: `#/page/${p.id}`, "data-id": String(p.id) },
-    p.ready ? h("img", { src: imageUrl(p.id, "thumb"), alt: "", loading: "lazy" }) : h("i", { class: "blank" }),
+    thumb(p),
     h("div", {}, h("strong", {}, p.about || opening.split("\n")[0].slice(0, 70) || (p.code ? pageLabel(p) : t("not_filed"))),
       facts && h("span", { class: "muted" }, facts),
       hits ? h("p", {}, p.parts.map(([text, hit]) => (hit ? h("mark", {}, text) : text))) : p.summary && h("p", { class: "sum" }, p.summary),
@@ -1762,7 +1808,7 @@ function enlarge(ids, id) {
       zoom = zoomable(surface, picture, { turned: go, changed: (scale) => { percent.textContent = `${Math.round(scale * 100)}%`; } });
       zoom.reset();
     } catch (e) {
-      if (mine === turn) stage.replaceChildren(h("p", {}, e instanceof ApiError ? e.message : t("reprocessing")));
+      if (mine === turn) stage.replaceChildren(h("p", {}, e instanceof ApiError ? e.message : t("no_picture")));
     }
   };
   const box = h("dialog", { class: "viewer", "aria-label": t("enlarge"), onclose: () => {
@@ -1805,6 +1851,7 @@ async function pageView(id) {
   }
   const { ids, from } = trail;
   drawNav();
+  if (p.typed) return noteView(p, n, ids, from);
   const at = ids.indexOf(ids.includes(id) ? id : p.versions[0]?.id);
   const go = (step) => {
     const next = at >= 0 && ids[at + step];
@@ -1842,7 +1889,7 @@ async function pageView(id) {
     marks.hidden = kind === "original";
     picture.replaceChildren(ready ? h("img", { src: `${imageUrl(id, kind)}?${Date.now()}`, alt: "" }) : h("p", { class: "muted" }, t("reprocessing")), marks);
   };
-  const kinds = KINDS.filter(([kind]) => p.ready || kind !== "vector");
+  const kinds = KINDS.filter(([kind]) => (p.ready || kind !== "vector") && (!p.ink || kind === "color" || kind === "vector"));
   tabs.append(...kinds.map(([kind, label]) => h("button", { "data-kind": kind, onclick: () => look(kind) }, t(label))));
   look(kinds.some(([kind]) => kind === pictureKind) ? pictureKind : "color");
   picture.addEventListener("click", () => enlarge(ids.includes(id) ? ids : [id], id));
@@ -1877,25 +1924,27 @@ async function pageView(id) {
     show();
   }) }, t("put_back"))) : h("div", { class: `actions ${asks && !filed ? "" : "for-menu"}` },
     !asks && h("button", { class: filed ? "" : "primary", onclick: () => chooseNotebook(id, p.number ?? p.question?.number, async () => { await tick(); show(); }) }, t(filed ? "move" : "choose_notebook")),
-    h("button", { onclick: act(async () => {
+    p.ink && !n && h("button", { class: "primary", onclick: () => { location.hash = `#/redraw/${id}`; } }, icon("pen"), t("draw_more")),
+    !p.ink && h("button", { onclick: act(async () => {
       const { found } = await api("POST", `versions/${id}/edges`);
       if (!found) return toast(t("whole_unclear"));
       await tick();
       show();
     }) }, t("find_edges")),
-    h("button", { onclick: () => adjust(p) }, t("adjust")),
+    !p.ink && h("button", { onclick: () => adjust(p) }, t("adjust")),
     // A sheet taken as an open book is cut in half, and the other way round.
-    h("button", { onclick: act(async () => { await api("POST", `versions/${id}/book`, p.side === "single"); await tick(); show(); }) }, t(p.side === "single" ? "is_book" : "is_page")),
-    p.suffix && h("button", { onclick: act(async () => { await api("POST", `versions/${id}/file`, { notebook: p.notebook, number: p.number, new_version: true }); await tick(); show(); }) }, t("same_page", { n: p.number })),
+    !p.ink && h("button", { onclick: act(async () => { await api("POST", `versions/${id}/book`, p.side === "single"); await tick(); show(); }) }, t(p.side === "single" ? "is_book" : "is_page")),
+    p.suffix && !p.ink && h("button", { onclick: act(async () => { await api("POST", `versions/${id}/file`, { notebook: p.notebook, number: p.number, new_version: true }); await tick(); show(); }) }, t("same_page", { n: p.number })),
     !n && p.ready && h("button", { onclick: () => exportPages({ pages: [id] }, 1, "page") }, t("export")),
     filed && h("button", { class: "quiet", onclick: act(async () => { await api("POST", `versions/${id}/unsort`); toast(t("undone")); await tick(); show(); }) }, t("undo")),
-    (filed || !asks) && deleteButton(`versions/${id}`, deleted));
+    (filed || !asks) && deleteButton(`versions/${id}`, deleted, p.ink ? "delete_drawing" : undefined));
   const view = book(p.trashed ? null : n, [
+    n && p.ink && h("button", { onclick: () => { location.hash = `#/redraw/${id}`; } }, icon("pen"), t("draw_more")),
     n && p.ready && h("button", { onclick: () => exportPages({ pages: [id] }, 1, pageLabel(p)) }, t("export"))],
     [pager, tabs, h("div", { class: "turning" }, picture, arrow(-1, "page_before"), arrow(1, "page_after"))],
     h("div", { class: "stack" },
       h("div", { class: "about-page" }, filed ? tag(pageLabel(p)) : !asks && h("h1", {}, t(p.trashed ? "in_trash" : p.state === "pending" ? "processing" : p.state === "review" ? "review" : p.state === "discarded" ? "hidden_duplicate" : "q_unsorted")),
-        h("p", { class: "muted" }, t("photographed", { date }), p.trashed && wasAt(p) && ` · ${wasAt(p)}`)),
+        h("p", { class: "muted" }, t(p.ink ? "drawn_on" : "photographed", { date }), p.trashed && wasAt(p) && ` · ${wasAt(p)}`)),
       incomplete(p) && h("div", { class: "notice stack" }, h("p", {}, t(`whole_${p.whole}`)), h("div", { class: "actions" },
         h("a", { class: "button", href: "#/capture" }, t("retake")),
         h("button", { onclick: act(async () => { await api("POST", `versions/${id}/whole`); show(); }) }, t("whole_fine")))),
@@ -1915,6 +1964,321 @@ async function pageView(id) {
     refresh = async () => { if ((await api("GET", `versions/${id}`, null, { refresh: true })).ready) show(); };
   });
   return view;
+}
+
+// ---------- typed notes ----------
+
+/** The app locks itself when nothing is heard from the user for a while. Writing and drawing count. */
+let told = 0;
+function alive() {
+  if (Date.now() - told < 60_000) return;
+  told = Date.now();
+  api("GET", "state").catch(() => {});
+}
+
+const namesIn = (text) => [...text.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)].map((m) => m[1]);
+const base64 = (blob) => new Promise((done, failed) => {
+  const reader = new FileReader();
+  reader.onload = () => done(reader.result.slice(reader.result.indexOf(",") + 1));
+  reader.onerror = () => failed(reader.error);
+  reader.readAsDataURL(blob);
+});
+
+/** The parts of a note as elements. `fresh` has the pictures that are not stored yet. */
+function noteParts(id, title, text, fresh = new Map()) {
+  const names = new Map();
+  const content = [title && h("h1", {}, title), markdown(h, text, (name) => {
+    const src = fresh.get(name)?.url ?? (id && /^[^/:~]+$/.test(name) ? `/api/versions/${id}/files/${encodeURIComponent(name)}` : null);
+    if (src) names.set(src, name);
+    return src;
+  })];
+  return { content, nameOf: (image) => names.get(image.getAttribute("src")) ?? "" };
+}
+
+/** Title, tags and text of a note, with pictures, and a drawing on top. `save` gets them, and the screen changes after it. */
+function noteForm(first, save, cancel) {
+  const fresh = new Map(); // Pictures by their names in the text.
+  let strokes = first.ink?.strokes ?? [];
+  let base = null; // The note as it was when these strokes were drawn.
+  const title = h("input", { value: first.title, placeholder: t("d_title"), "aria-label": t("d_title"), maxlength: "200", autocomplete: "off" });
+  const tags = h("input", { value: first.tags.join(", "), placeholder: t("note_tags"), "aria-label": t("note_tags"), autocomplete: "off" });
+  const text = h("textarea", { rows: "14", "aria-label": t("text"), placeholder: t("note_hint") });
+  text.value = first.text;
+  const strip = h("div", { class: "strip" });
+  const preview = h("div", { class: "preview" });
+  const changed = () => { unsaved = location.hash; alive(); };
+
+  /** Lay the note out as it is now, with its drawing. */
+  async function arrange(note = { title: title.value, text: text.value }) {
+    const parts = noteParts(first.id, note.title.trim(), note.text, fresh);
+    const place = notePaper(h, parts.content, parts.nameOf);
+    preview.replaceChildren(place.el);
+    const layout = await place.measure();
+    base ??= layout;
+    const moved = moveInk(strokes, base, layout);
+    place.set(moved);
+    return { place, layout, moved };
+  }
+  let timer;
+  const shown = () => strokes.length > 0 || namesIn(text.value).length > 0;
+  const look = () => {
+    clearTimeout(timer);
+    preview.classList.toggle("off", !shown());
+    if (shown()) arrange().catch(console.error);
+    strip.replaceChildren(...[...new Set(namesIn(text.value))].map((name) => {
+      const src = fresh.get(name)?.url ?? (first.id && !/[/:~]/.test(name) ? `/api/versions/${first.id}/files/${encodeURIComponent(name)}` : null);
+      return src && h("figure", {}, h("img", { src, alt: name }), h("button", { type: "button", class: "round", "aria-label": t("remove"), title: t("remove"), onclick: () => {
+        text.value = text.value.replace(/!\[[^\]]*\]\(([^)\s]+)\)\n{0,2}/g, (all, other) => (other === name ? "" : all));
+        changed();
+        look();
+      } }, icon("close")));
+    }).filter(Boolean));
+  };
+
+  async function attach(files) {
+    for (const file of files) {
+      const bitmap = await createImageBitmap(file).catch(() => null);
+      if (!bitmap) { toast(t("e_bad_picture")); continue; }
+      bitmap.close();
+      const end = { "image/png": "png", "image/webp": "webp", "image/gif": "gif" }[file.type] ?? "jpg";
+      const stem = file.name.replace(/\.[^.]*$/, "").replace(/[^\p{L}\p{N}_-]+/gu, "-").slice(0, 40).replace(/^-+|-+$/g, "") || "picture";
+      const name = `${stem}-${Date.now().toString(36)}${fresh.size}.${end}`;
+      fresh.set(name, { blob: file, url: URL.createObjectURL(file) });
+      const [before, after] = [text.value.slice(0, text.selectionStart), text.value.slice(text.selectionEnd)];
+      const gap = (part) => (!part || part.endsWith("\n\n") ? "" : part.endsWith("\n") ? "\n" : "\n\n");
+      const start = `${before}${gap(before)}![](${name})\n\n`;
+      text.value = start + after.replace(/^\n+/, "");
+      text.setSelectionRange(start.length, start.length);
+      changed();
+    }
+    look();
+  }
+  const pictures = (list) => [...(list ?? [])].filter((f) => f.type.startsWith("image/"));
+  const picker = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp,image/gif", multiple: true, hidden: true, onchange: act(async () => {
+    const files = [...picker.files];
+    picker.value = "";
+    await attach(files);
+  }) });
+  for (const [event, from] of [["paste", "clipboardData"], ["drop", "dataTransfer"]]) text.addEventListener(event, (e) => {
+    const files = pictures(e[from]?.files);
+    if (!files.length) return;
+    e.preventDefault();
+    attach(files).catch(console.error);
+  });
+
+  /** Draw on the note as it is now. Tells whether something was drawn. */
+  const draw = async () => {
+    if (!title.value.trim() && !text.value.trim()) throw new ApiError("empty_note");
+    preview.classList.remove("off");
+    const { place, layout, moved } = await arrange();
+    return new Promise((done) => {
+      main.append(drawOn({ h, t, icon, onDraw: changed }, place, layout, moved, (next, different) => {
+        if (different) [strokes, base] = [next, layout];
+        look();
+        done(different);
+      }, () => { look(); done(false); }, title.value.trim() || t("typed_note")));
+    });
+  };
+
+  const store = async () => {
+    const note = { title: title.value, tags: tags.value.split(/[,，、]/).map((x) => x.trim().replace(/^#/, "")).filter(Boolean), text: text.value, pictures: [], ink: null };
+    if (strokes.length) {
+      preview.classList.remove("off");
+      // As the server stores it, so that it looks the same afterwards.
+      const { layout, moved } = await arrange({ title: note.title, text: note.text.replace(/^\n+/, "").trimEnd() });
+      note.ink = inkOf(moved, layout);
+    } else if (first.ink) note.ink = { width: 520, height: 735, paper: "plain", strokes: [] };
+    for (const name of new Set(namesIn(note.text))) if (fresh.has(name)) note.pictures.push({ name, data: await base64(fresh.get(name).blob) });
+    await save(note);
+    for (const { url } of fresh.values()) URL.revokeObjectURL(url);
+  };
+  const form = h("form", { class: "stack write", oninput: () => {
+    changed();
+    clearTimeout(timer);
+    timer = setTimeout(look, 700);
+  }, onsubmit: act(store) }, title, tags,
+    h("div", { class: "actions" }, h("button", { type: "button", onclick: () => picker.click() }, icon("picture"), t("add_pictures")),
+      h("button", { type: "button", onclick: act(draw) }, icon("pen"), t("draw_on"))), picker,
+    text, strip, h("p", { class: "muted" }, t("note_help")),
+    h("div", { class: "actions" }, h("button", { class: "primary" }, t("save")), h("button", { type: "button", class: "quiet", onclick: () => { if (!unsaved || confirm(t("leave_unsaved"))) { unsaved = null; cancel(); } } }, t("cancel"))),
+    preview);
+  return { form, focus: () => { look(); (first.text ? text : title).focus(); }, draw, store };
+}
+
+async function writeNote(id) {
+  await loadNotebooks();
+  const n = notebook(id);
+  if (!n) throw new ApiError("not_found");
+  const { form, focus } = noteForm({ title: "", tags: [], text: "" }, async (note) => {
+    const made = await api("POST", "typed", { notebook: id, ...note });
+    unsaved = null;
+    trail = null;
+    toast(t("saved"));
+    location.replace(`#/page/${made.id}`);
+  }, () => { location.hash = `#/notebook/${id}`; });
+  const view = book(n, [], [h("div", { class: "pager" }, h("a", { href: `#/notebook/${id}` }, icon("back"), n.title || n.code)), form], h("div", { class: "stack" }, h("h2", {}, t("write_note")), h("p", {}, t("write_note_help")),
+    h("p", { class: "muted" }, t("write_or_draw"), " ", h("a", { href: `#/draw/${id}` }, t("draw_sheet")))), "page typing");
+  view.addEventListener("shown", focus);
+  return view;
+}
+
+/** A blank sheet for drawing by hand, or one that was drawn before (`version`). */
+async function drawSheet(id, version) {
+  const [ink] = await Promise.all([version ? api("GET", `versions/${version}/ink`) : null, loadNotebooks()]);
+  const n = notebook(id);
+  if (version ? !ink : !n) throw new ApiError("not_found");
+  const save = (then) => act(async () => {
+    const now = board.value();
+    if (!now.strokes.length) throw new ApiError("empty_drawing");
+    const drawing = { width: ink?.width ?? 1000, height: ink?.height ?? 1414, ...now };
+    const made = version && !board.changed() ? {} : await api(version ? "PUT" : "POST", version ? `drawings/${version}` : "drawings", { notebook: id, ink: drawing });
+    unsaved = null;
+    trail = null;
+    board.end();
+    toast(t("saved"));
+    then(version ?? made.id);
+  });
+  const board = pad({
+    h, t, icon, title: n ? n.title || n.code : t("draw_sheet"), choosePaper: true, width: ink?.width ?? 1000, height: ink?.height ?? 1414, strokes: ink?.strokes,
+    paper: ink?.paper ?? (PAPERS.includes(localStorage.getItem("paper")) ? localStorage.getItem("paper") : "ruled"),
+    onDraw: () => { unsaved = location.hash; alive(); },
+    onClose: () => { unsaved = null; location.replace(version ? `#/page/${version}` : `#/notebook/${id}`); },
+    buttons: [!version && h("button", { type: "button", class: "wide-only", onclick: save(show) }, t("pad_next")),
+      !version && h("button", { type: "button", class: "round phone", "aria-label": t("pad_next"), title: t("pad_next"), onclick: save(show) }, icon("plus")),
+      h("button", { type: "button", class: "primary", onclick: save((made) => location.replace(`#/page/${made}`)) }, t("save"))],
+  });
+  return h("section", {}, board.el);
+}
+
+async function noteView(p, n, ids, from) {
+  const { id } = p;
+  const ink = p.ink ? await api("GET", `versions/${id}/ink`) : null;
+  const d = p.text.digest ?? { title: "", keywords: [], todos: [] };
+  const at = ids.indexOf(ids.includes(id) ? id : p.versions[0]?.id);
+  const go = (step) => { if (at >= 0 && ids[at + step]) location.replace(`#/page/${ids[at + step]}`); };
+  const again = async () => { await tick(); show(); };
+  const place = h("div", { class: "stack" });
+  const parts = noteParts(id, d.title, p.text.text);
+  const inky = ink && notePaper(h, parts.content, parts.nameOf);
+  inky?.set(ink.strokes);
+  const paper = inky?.el ?? h("article", { class: "paper" }, parts.content);
+  const read = () => place.replaceChildren(paper);
+  const edit = async (drawing) => {
+    const { form, focus, draw, store } = noteForm({ id, title: d.title, tags: d.keywords, text: p.text.text, ink }, async (note) => {
+      await api("PUT", `typed/${id}`, note);
+      unsaved = null;
+      toast(t("saved"));
+      show();
+    }, read);
+    place.replaceChildren(form);
+    if (drawing !== true) return focus();
+    // Straight to the pen, and back when it is done. Not saved, the form keeps what was drawn.
+    if (await draw()) await store();
+    else { unsaved = null; read(); }
+  };
+  read();
+  const step = (by, name) => h("button", { class: "round", "aria-label": t(name), title: t(name), disabled: !(at >= 0 && ids[at + by]), onclick: () => go(by) }, icon(by < 0 ? "back" : "next"));
+  const back = notebook(Number(/^#\/notebook\/(\d+)/.exec(from)?.[1]));
+  const actions = p.trashed ? h("div", { class: "actions" }, h("button", { class: "primary", onclick: act(async () => { await api("POST", `versions/${id}/restore`); toast(t("put_back_done")); trail = null; await again(); }) }, t("put_back")))
+    : h("div", { class: "actions" }, h("button", { class: "primary", onclick: act(edit) }, t("edit")), h("button", { onclick: act(() => edit(true)) }, icon("pen"), t("draw_on")),
+      h("button", { onclick: () => chooseNotebook(id, null, again) }, t(n ? "move" : "choose_notebook")),
+      h("button", { onclick: () => exportPages({ pages: [id] }, 1, n ? pageLabel(p) : "note") }, t("export")),
+      deleteButton(`versions/${id}`, async () => { trail = null; location.replace(n ? `#/notebook/${n.id}` : "#/review"); await tick(); }, "delete_note"));
+  const imported = p.reasons?.map((r) => ({ imported: "md", imported_keep: "json" })[r.key]).find(Boolean);
+  const view = book(p.trashed ? null : n, [], [
+    h("div", { class: "pager" }, h("a", { href: from }, icon("back"), back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/trash": "trash" }[from] ?? "notebooks")),
+      at >= 0 && ids.length > 1 && [h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })), step(-1, "page_before"), step(1, "page_after")]), place],
+    h("div", { class: "stack" },
+      h("div", { class: "about-page" }, n ? tag(pageLabel(p)) : h("h1", {}, t(p.trashed ? "in_trash" : "q_unsorted")),
+        h("p", { class: "muted" }, t("written_on", { date: new Date(p.created * 1000).toLocaleString(language()) }), p.trashed && wasAt(p) && ` · ${wasAt(p)}`)),
+      d.keywords.length > 0 && h("p", { class: "tags" }, d.keywords.map((k) => h("span", {}, `#${k}`))),
+      d.todos.length > 0 && [h("h2", {}, t("d_todos")), h("ul", { class: "todos" }, d.todos.map((x) => h("li", {}, x)))],
+      actions,
+      imported && h("p", {}, h("a", { href: imageUrl(id, "original"), download: `${d.title.replace(/[\\/:*?"<>|]/g, "-") || "note"}.${imported}` }, t("original_file"))),
+      p.versions.length > 1 && [h("h2", {}, t("versions")), h("ul", { class: "reasons" }, p.versions.map((v, i) =>
+        h("li", {}, h("a", { href: `#/page/${v.id}`, "aria-current": v.id === id ? "true" : null }, new Date(v.created * 1000).toLocaleString(language())), i === 0 && ` (${t("current")})`)))]), "page typing");
+  view.addEventListener("shown", () => { turnPages = go; });
+  return view;
+}
+
+// ---------- import ----------
+
+/** Notes from other programs: first a look at what is there, then the import. */
+async function importNotes() {
+  const [{ found, target }] = await Promise.all([api("GET", "notes"), loadNotebooks()]);
+  const wanted = Number(address()[1]);
+  const folder = h("input", { value: target.folder || found[0] || "", spellcheck: "false", autocomplete: "off", placeholder: t("obsidian_example"), "aria-label": t("import_folder") });
+  const file = h("input", { type: "file", accept: ".zip,.md,.markdown,application/zip,text/markdown", multiple: true, hidden: true });
+  const result = h("div", { class: "stack", role: "status" });
+  let source = null; // Asks the server about the chosen folder or files.
+
+  const list = (key, names, how = "notice") => names.length > 0 && h("details", { class: how }, h("summary", {}, t(key, { n: names.length })), h("ul", { class: "reasons" }, names.slice(0, 200).map((x) => h("li", {}, x))));
+  const line = (key, n, how = "muted") => n > 0 && h("p", { class: how }, t(key, { n }));
+  const ask = async (to) => {
+    result.replaceChildren(h("p", { class: "muted" }, t(to.notebook ? "import_wait" : "import_looking")));
+    try {
+      return await source(to);
+    } catch (e) {
+      result.replaceChildren();
+      throw e;
+    }
+  };
+  const look = async (next) => {
+    source = next;
+    const r = await ask({ notebook: null, update: false, archived: true });
+    const into = h("select", {}, h("option", { value: "" }, t("import_new_book")), active().map((n) => h("option", { value: String(n.id), selected: n.id === wanted }, `${n.code} ${n.title}`)));
+    const name = h("input", { value: t("import_book_name"), maxlength: "200" });
+    const naming = field(t("import_named"), name);
+    const drawNaming = () => { naming.hidden = Boolean(into.value); };
+    into.addEventListener("change", drawNaming);
+    drawNaming();
+    const update = h("input", { type: "checkbox", checked: true });
+    const archived = h("input", { type: "checkbox", checked: true });
+    const start = act(async () => {
+      let id = Number(into.value);
+      if (!id && r.new > (archived.checked ? 0 : r.archived)) id = (await api("POST", "notebooks", { title: name.value })).id;
+      // Changed notes go to the pages they have already.
+      done(await ask({ notebook: id || active()[0].id, update: r.changed > 0 && update.checked, archived: archived.checked }), id);
+    });
+    result.replaceChildren(...[
+      h("h2", {}, r.new || r.changed ? t("import_found", { n: r.new }) : t("import_nothing")),
+      r.titles.length > 0 && h("p", { class: "muted" }, r.titles.join(" · "), r.new > r.titles.length && " …"),
+      line("import_pictures", r.pictures), line("import_same", r.same), line("import_ours", r.ours), line("import_empty", r.empty), line("import_trashed", r.trashed), line("import_others", r.others),
+      list("import_without", r.without), list("import_kept", r.kept), list("import_failed", r.failed),
+      r.changed > 0 && h("label", { class: "check" }, update, h("span", {}, t("import_changed", { n: r.changed }))),
+      r.archived > 0 && h("label", { class: "check" }, archived, h("span", {}, t("import_archived", { n: r.archived }))),
+      r.new > 0 && [field(t("import_into"), into, t("import_into_help")), naming],
+      (r.new > 0 || r.changed > 0) && h("button", { class: "primary", onclick: start }, t("import_start")),
+    ].flat().filter(Boolean));
+  };
+  const done = (r, id) => {
+    result.replaceChildren(...[
+      h("h2", {}, t("import_done")), line("import_stored", r.stored, "good"), line("import_updated", r.updated, "good"),
+      list("import_without", r.without), list("import_kept", r.kept), list("import_failed", r.failed),
+      id > 0 && r.stored > 0 && h("a", { class: "button primary", href: `#/notebook/${id}` }, t("import_open")),
+    ].filter(Boolean));
+    loadNotebooks().catch(() => {});
+  };
+
+  file.addEventListener("change", act(async () => {
+    const files = [...file.files];
+    file.value = "";
+    if (!files.length) return;
+    const zips = files.filter((f) => /\.zip$/i.test(f.name));
+    if (zips.length > 1 || (zips.length && files.length > 1)) return toast(t("import_one_zip"));
+    if (zips.length) return look((to) => api("POST", `import/zip?update=${to.update}&archived=${to.archived}${to.notebook ? `&notebook=${to.notebook}` : ""}`, zips[0]));
+    const notes = await Promise.all(files.map(async (f) => [f.name, await f.text()]));
+    await look((to) => api("POST", "import/texts", { notes, ...to }));
+  }));
+  const others = found.filter((path) => path !== folder.value);
+  return h("section", {}, h("div", { class: "pager" }, h("a", { href: wanted ? `#/notebook/${wanted}` : "#/settings" }, icon("back"), wanted ? notebook(wanted)?.title || t("notebooks") : t("settings"))),
+    h("h1", {}, t("import")), h("p", {}, t("import_help")),
+    h("form", { class: "stack", onsubmit: act(() => look((to) => api("POST", "import/folder", { folder: folder.value, ...to }))) },
+      field(t("import_folder"), folder, t("import_folder_help")),
+      others.map((path) => h("button", { type: "button", class: "quiet", onclick: () => { folder.value = path; } }, path)),
+      h("div", { class: "actions" }, h("button", {}, t("import_look")), h("button", { type: "button", onclick: () => file.click() }, t("import_files")), file)),
+    result,
+    h("details", { class: "stack" }, h("summary", {}, t("import_how")), h("ul", { class: "reasons" }, t("import_from").map((x) => h("li", {}, x)))));
 }
 
 /** Maps places from 0 to 1 onto four corners, as a camera sees them. */
@@ -2110,6 +2474,7 @@ async function settings() {
     h("div", { class: "stack" }, h("h2", {}, t("read_all")), h("p", {}, t("read_all_help")), readingNow(),
       h("button", { onclick: act(() => readAgain({})) }, t("read_all"))),
     trashSettings(s),
+    h("div", { class: "stack" }, h("h2", {}, t("import")), h("p", {}, t("import_help")), h("a", { class: "button", href: "#/import" }, t("import_open_screen"))),
     obsidianSettings(),
     backups(),
     h("form", { class: "stack", onsubmit: savePassword }, h("h2", {}, t("security")), h("p", {}, t("lock_help")),
@@ -2141,7 +2506,15 @@ document.addEventListener("keydown", (e) => {
   if (!step || !turnPages || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || document.querySelector("dialog[open]") || e.target.closest("input, textarea, select")) return;
   turnPages(step);
 });
-window.addEventListener("hashchange", show);
+window.addEventListener("hashchange", () => {
+  if (unsaved && location.hash === unsaved) return;
+  if (unsaved && !confirm(t("leave_unsaved"))) {
+    location.hash = unsaved;
+    return;
+  }
+  show();
+});
+window.addEventListener("beforeunload", (e) => { if (unsaved || held) e.preventDefault(); });
 window.addEventListener("online", tick);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 setInterval(() => { if (!document.hidden) tick(); }, 3000);

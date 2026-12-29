@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use image::{GrayImage, RgbImage, imageops::FilterType};
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, RgbImage, imageops::FilterType};
 use krilla::{
     Document,
     color::rgb,
@@ -26,7 +26,9 @@ use crate::{
     imaging::fit,
     ink::Pens,
     lines::Area,
+    markdown::{Block, blocks, replace_pictures},
     notes,
+    pad::{Ink, is_sheet},
     store::Vault,
 };
 
@@ -59,6 +61,12 @@ pub struct Page {
     pub picture: String,
     /// The text or what it is about is still to be read.
     pub waiting: bool,
+    /// A note without a photo. Its text is Markdown.
+    pub typed: bool,
+    /// Pictures in a typed note: their names and files.
+    pub files: Vec<(String, String)>,
+    /// What was drawn in the app, on a typed note or as a sheet of its own.
+    pub ink: Option<Ink>,
 }
 
 pub struct Exported {
@@ -79,6 +87,8 @@ pub fn export(vault: &Vault, pages: &[Page], format: Format) -> Result<Exported>
         Format::Markdown => ("md", "text/markdown; charset=utf-8", markdown(pages).into_bytes()),
         Format::Notes => ("zip", "application/zip", notes::zip(vault, pages)?),
         Format::Docx => ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", docx(pages)?),
+        // There is no ink in typed notes that nobody has drawn on.
+        Format::Svg if pages.iter().all(|p| p.typed && p.ink.is_none()) => return Err(Error::Bad("no_ink")),
         Format::Svg => match pages {
             [page] => ("svg", "image/svg+xml", svg(vault, page)?.into_bytes()),
             _ => ("zip", "application/zip", svgs(vault, pages)?),
@@ -171,12 +181,15 @@ pub fn draw(color: &RgbImage) -> Result<String> {
 }
 
 fn svg(vault: &Vault, page: &Page) -> Result<String> {
-    draw(&color(vault, page)?)
+    match &page.ink {
+        Some(ink) => Ok(ink.svg()),
+        None => draw(&color(vault, page)?),
+    }
 }
 
 fn svgs(vault: &Vault, pages: &[Page]) -> Result<Vec<u8>> {
     let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (n, page) in pages.iter().enumerate() {
+    for (n, page) in pages.iter().filter(|p| !p.typed || p.ink.is_some()).enumerate() {
         // Several pages may have no number.
         let name = format!("{:03} {}.svg", n + 1, if page.label.is_empty() { "page" } else { &page.label });
         zip.start_file(name, SimpleFileOptions::default()).map_err(failed)?;
@@ -210,7 +223,7 @@ fn fill(color: rgb::Color) -> Fill {
     Fill { paint: color.into(), opacity: NormalizedF32::ONE, rule: FillRule::NonZero }
 }
 
-fn rectangle(width: f32, height: f32) -> Option<Path> {
+pub(crate) fn rectangle(width: f32, height: f32) -> Option<Path> {
     let mut path = PathBuilder::new();
     path.move_to(0.0, 0.0);
     path.line_to(width, 0.0);
@@ -243,12 +256,12 @@ impl Face {
     }
 }
 
-struct Fonts(Vec<Face>);
+pub(crate) struct Fonts(Vec<Face>);
 
 impl Fonts {
     /// Fonts of this computer: the first has nearly everything, the others
     /// fill gaps such as ☐ and ✓.
-    fn load() -> Result<Self> {
+    pub(crate) fn load() -> Result<Self> {
         let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         let windows = |name: &str| format!("{windows}\\Fonts\\{name}");
         let places = [
@@ -293,9 +306,36 @@ impl Fonts {
         out
     }
 
+    /// Break a line into lines of at most this width, for a font size of 1.
+    fn wrap(&self, line: &str, most: f32) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut used = 0.0;
+        let mut words: Vec<String> = Vec::new();
+        let mut before = ' ';
+        for c in line.chars().map(|c| if c == '\t' { ' ' } else { c }) {
+            // Chinese can break anywhere, other text after a space.
+            if before == ' ' && c != ' ' || c >= '\u{2e80}' || before >= '\u{2e80}' || words.is_empty() || words.last().is_some_and(|w| w.len() > 60) {
+                words.push(String::new());
+            }
+            words.last_mut().expect("just added").push(c);
+            before = c;
+        }
+        for word in words {
+            let width: f32 = self.split(&word).iter().map(|p| p.2).sum();
+            let visible: f32 = self.split(word.trim_end()).iter().map(|p| p.2).sum();
+            if used > 0.0 && used + visible > most {
+                out.push(String::new());
+                used = 0.0;
+            }
+            out.last_mut().expect("never empty").push_str(&word);
+            used += width;
+        }
+        out
+    }
+
     /// Draw a line of text that fills the width of its area. Without `size`,
     /// the letters also get the height of the area.
-    fn draw(&self, surface: &mut Surface, line: &str, area: [f32; 4], size: Option<f32>) {
+    pub(crate) fn draw(&self, surface: &mut Surface, line: &str, area: [f32; 4], size: Option<f32>) {
         let parts = self.split(line);
         let natural: f32 = parts.iter().map(|p| p.2).sum();
         let [left, top, right, bottom] = area;
@@ -320,9 +360,24 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
     let tracer = tracer().build().map_err(failed)?;
     let mut document = Document::new();
     for page in pages {
-        let color = color(vault, page)?;
+        if page.typed {
+            match &page.ink {
+                Some(ink) => ink.typed(&mut document, &fonts, HEIGHT, |name| {
+                    let file = page.files.iter().find(|f| f.0 == name)?;
+                    on_white(&vault.read_file(&file.1).ok()?.1)
+                })?,
+                None => typed(vault, &mut document, &fonts, page)?,
+            }
+            continue;
+        }
+        let color = match &page.ink {
+            Some(ink) if format == Format::Text => ink.plain().picture()?,
+            _ => color(vault, page)?,
+        };
         let (w, h) = (color.width() as f32, color.height() as f32);
-        let mut drawing = (format != Format::Scan).then(|| Drawing::find(&color));
+        // What was drawn here needs no tracing.
+        let ink = page.ink.as_ref().filter(|_| format == Format::Vector);
+        let mut drawing = (format != Format::Scan && ink.is_none()).then(|| Drawing::find(&color));
         let scale = HEIGHT / h;
         let size = Size::from_wh(w * scale, HEIGHT).ok_or_else(|| failed("empty page"))?;
         let mut sheet = document.start_page_with(PageSettings::new(size));
@@ -373,7 +428,11 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
                 surface.draw_path(&path);
             }
         }
-        if let Some(drawing) = &drawing {
+        if let Some(ink) = ink {
+            surface.push_transform(&Transform::from_scale(size.width() / ink.width, HEIGHT / ink.height));
+            ink.draw(&mut surface);
+            surface.pop();
+        } else if let Some(drawing) = &drawing {
             let doc = trace(&tracer, drawing, &color)?;
             surface.push_transform(&Transform::from_scale(scale, scale));
             draw_ink(&mut surface, &doc);
@@ -386,6 +445,91 @@ fn pdf(vault: &Vault, pages: &[Page], format: Format) -> Result<Vec<u8>> {
         sheet.finish();
     }
     document.finish().map_err(failed)
+}
+
+/// Set a typed note on as many pages as it needs.
+fn typed(vault: &Vault, document: &mut Document, fonts: &Fonts, page: &Page) -> Result<()> {
+    const EDGE: f32 = 36.0;
+    const SIZE: f32 = 10.0;
+    let size = Size::from_wh(HEIGHT / 2f32.sqrt(), HEIGHT).ok_or_else(|| failed("empty page"))?;
+    let wide = size.width() - 2.0 * EDGE;
+    enum Item {
+        Line(String, f32),
+        Picture(Image, Size),
+        Gap,
+    }
+    let mut items = Vec::new();
+    let title = Block::Line(1, heading(page));
+    for block in std::iter::once(title).chain(blocks(&page.text)) {
+        match block {
+            Block::Gap => items.push(Item::Gap),
+            Block::Line(level, text) => {
+                let size = match level { 1 => 15.0, 2 => 13.0, 3..=6 => 11.5, _ => SIZE };
+                items.extend(fonts.wrap(&text, wide / size).into_iter().map(|line| Item::Line(line, size)));
+                if level > 0 {
+                    items.push(Item::Gap);
+                }
+            }
+            Block::Picture(name) => {
+                let file = page.files.iter().find(|f| f.0 == name);
+                let picture = file.and_then(|f| on_white(&vault.read_file(&f.1).ok()?.1));
+                let Some(picture) = picture else {
+                    items.push(Item::Line(format!("[{name}]"), SIZE));
+                    continue;
+                };
+                let (w, h) = (picture.width() as f32, picture.height() as f32);
+                let scale = (wide / w).min(HEIGHT * 0.6 / h).min(0.75);
+                let jpeg = crate::imaging::jpeg(&picture.into(), 88);
+                let size = Size::from_wh(w * scale, h * scale).ok_or_else(|| failed("empty picture"))?;
+                items.push(Item::Picture(Image::from_jpeg(jpeg.into(), true).map_err(failed)?, size));
+            }
+        }
+    }
+    let height = |item: &Item| match item {
+        Item::Line(_, size) => size * 1.45,
+        Item::Picture(_, size) => size.height() + 8.0,
+        Item::Gap => 6.0,
+    };
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        let mut sheet = document.start_page_with(PageSettings::new(size));
+        let mut surface = sheet.surface();
+        surface.set_fill(Some(fill(rgb::Color::new(0, 0, 0))));
+        let mut top = EDGE;
+        while let Some(item) = items.next_if(|item| top == EDGE || top + height(item) <= HEIGHT - EDGE) {
+            let tall = height(&item);
+            match item {
+                Item::Line(line, size) => {
+                    let natural: f32 = fonts.split(&line).iter().map(|p| p.2).sum::<f32>() * size;
+                    fonts.draw(&mut surface, &line, [EDGE, top, EDGE + natural, top + tall], Some(size));
+                }
+                Item::Picture(picture, size) => {
+                    surface.push_transform(&Transform::from_translate(EDGE, top));
+                    surface.draw_image(picture, size);
+                    surface.pop();
+                }
+                Item::Gap => {}
+            }
+            top += tall;
+        }
+        surface.finish();
+        sheet.finish();
+    }
+    Ok(())
+}
+
+/// Any picture of a note, without its transparent parts.
+pub(crate) fn on_white(bytes: &[u8]) -> Option<RgbImage> {
+    // Phones store photos lying on their side, and which way is up.
+    let mut decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let up = decoder.orientation().ok()?;
+    let mut picture = DynamicImage::from_decoder(decoder).ok()?;
+    picture.apply_orientation(up);
+    let picture = picture.into_rgba8();
+    Some(RgbImage::from_fn(picture.width(), picture.height(), |x, y| {
+        let [r, g, b, a] = picture.get_pixel(x, y).0;
+        image::Rgb([r, g, b].map(|c| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8))
+    }))
 }
 
 fn erase(ink: &mut GrayImage, area: &Area) {
@@ -429,6 +573,12 @@ fn markdown(pages: &[Page]) -> String {
 
 /// The text and the to-dos.
 pub(crate) fn body(page: &Page) -> String {
+    if page.typed {
+        // Markdown already, with its to-dos. One file has no pictures.
+        let text = replace_pictures(&page.text, |alt, name| Some(format!("\\[{}\\]", if alt.is_empty() { name } else { alt })));
+        let drawn = if page.files.iter().any(|f| is_sheet(&f.0)) { "\n\n\\[✎\\]" } else { "" };
+        return format!("{}{drawn}\n\n", text.trim_end());
+    }
     let mut out = String::new();
     for block in page.text.split("\n\n").filter(|b| !b.trim().is_empty()) {
         // Two spaces keep the line breaks of the page.
@@ -481,6 +631,20 @@ fn docx(pages: &[Page]) -> Result<Vec<u8>> {
         if !page.digest.summary.is_empty() {
             paragraph("Summary", &page.digest.summary);
         }
+        if page.typed {
+            for block in blocks(&page.text) {
+                match block {
+                    Block::Line(0, line) => paragraph("Normal", &line),
+                    Block::Line(_, line) => paragraph("Heading2", &line),
+                    Block::Picture(name) => paragraph("Normal", &format!("[{name}]")),
+                    Block::Gap => paragraph("Normal", ""),
+                }
+            }
+            if page.ink.is_some() {
+                paragraph("Normal", "[✎]");
+            }
+            continue;
+        }
         for line in page.text.lines() {
             paragraph("Normal", line);
         }
@@ -529,6 +693,9 @@ mod tests {
             created: String::new(),
             picture: String::new(),
             waiting: false,
+            typed: false,
+            files: Vec::new(),
+            ink: None,
         };
         let text = markdown(&[page]);
         assert_eq!(text, "# A01 Garden\n\n## A01-2 · Shelf\n\n\\# 5 \\*big\\*  \n\\- \\[ \\] 買紙\n\n1\\. a\\_b\n\n- [ ] 買紙\n\n");

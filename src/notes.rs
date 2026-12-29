@@ -20,6 +20,7 @@ use crate::{
     error::{Error, Result},
     decide::NotebookId,
     export::{self, Page},
+    markdown::map_pictures,
     store::Vault,
 };
 
@@ -80,10 +81,15 @@ fn place(page: &Page) -> (String, String) {
     (if folder.is_empty() { "Unsorted".into() } else { folder }, file_name(&format!("{label} {}", page.digest.title)))
 }
 
-/// Changes whenever the picture does, so no picture is ever overwritten.
-fn picture_name(page: &Page) -> String {
+/// The pictures of a note: their names in the vault and their files. A name
+/// changes whenever the picture does, so none is ever overwritten.
+fn pictures(page: &Page) -> Vec<(String, &str)> {
     let label = if page.label.is_empty() { format!("page-{}", page.version) } else { page.label.clone() };
-    format!("{label}-{}.jpg", &page.picture[..page.picture.len().min(8)])
+    let name = |file: &str, end: &str| format!("{label}-{}.{end}", &file[..file.len().min(8)]);
+    if page.typed {
+        return page.files.iter().map(|(old, file)| (name(file, old.rsplit('.').next().unwrap_or("jpg")), &**file)).collect();
+    }
+    vec![(name(&page.picture, "jpg"), &page.picture)]
 }
 
 /// Obsidian allows no spaces in a tag, and no tag of digits alone.
@@ -123,7 +129,20 @@ fn note(page: &Page) -> Result<String> {
     if !page.digest.summary.is_empty() {
         out += &format!("> {}\n\n", export::escape(&page.digest.summary));
     }
-    out += &format!("![{}]({PICTURES}/{})\n\n", page.label, picture_name(page));
+    let pictures = pictures(page);
+    if page.typed {
+        out += &map_pictures(&page.text, |name| {
+            let n = page.files.iter().position(|f| f.0 == name)?;
+            Some(format!("{PICTURES}/{}", pictures[n].0))
+        });
+        out.push('\n');
+        // Other programs can't draw on a note, so its sheets follow as pictures.
+        for (n, _) in page.files.iter().enumerate().filter(|(_, f)| crate::pad::is_sheet(&f.0)) {
+            out += &format!("\n![✎]({PICTURES}/{})\n", pictures[n].0);
+        }
+        return Ok(out);
+    }
+    out += &format!("![{}]({PICTURES}/{})\n\n", page.label, pictures[0].0);
     out += &export::body(page);
     Ok(out)
 }
@@ -146,8 +165,14 @@ pub fn zip(vault: &Vault, pages: &[Page]) -> Result<Vec<u8>> {
         zip.start_file(name, SimpleFileOptions::default()).map_err(failed)?;
         zip.write_all(note(page)?.as_bytes())?;
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        zip.start_file(format!("{folder}/{PICTURES}/{}", picture_name(page)), stored).map_err(failed)?;
-        zip.write_all(&vault.read_file(&page.picture)?.1)?;
+        for (name, file) in pictures(page) {
+            let name = format!("{folder}/{PICTURES}/{name}");
+            // The same photo may have been chosen twice.
+            if taken.insert(name.to_lowercase()) {
+                zip.start_file(name, stored).map_err(failed)?;
+                zip.write_all(&vault.read_file(file)?.1)?;
+            }
+        }
     }
     Ok(zip.finish().map_err(failed)?.into_inner())
 }
@@ -170,7 +195,13 @@ struct Entry {
     /// Below the top folder, with `/`.
     path: String,
     hash: String,
+    /// Names and hashes.
+    #[serde(default)]
+    pictures: Vec<(String, String)>,
+    /// The only one, in lists of the first version with this export.
+    #[serde(default, skip_serializing)]
     picture: String,
+    #[serde(default, skip_serializing)]
     picture_hash: String,
 }
 
@@ -306,10 +337,14 @@ fn write_one(vault: &Vault, top: &Path, page: &Page, again: bool, written: &mut 
     let (folder, stem) = place(page);
     let code = page.label.split('-').next().unwrap_or_default();
     let folder = written.folders.entry(code.into()).or_insert(folder).clone();
-    let picture = format!("{folder}/{PICTURES}/{}", picture_name(page));
-    let bytes = vault.read_file(&page.picture)?.1;
-    if !top.join(&picture).exists() {
-        put(&top.join(&picture), &bytes)?;
+    let mut stored = Vec::new();
+    for (name, file) in pictures(page) {
+        let name = format!("{folder}/{PICTURES}/{name}");
+        let bytes = vault.read_file(file)?.1;
+        if !top.join(&name).exists() {
+            put(&top.join(&name), &bytes)?;
+        }
+        stored.push((name, hash(&bytes)));
     }
     let path = match &old {
         // Links in the vault point to this name.
@@ -319,15 +354,18 @@ fn write_one(vault: &Vault, top: &Path, page: &Page, again: bool, written: &mut 
         }
         _ => put_new(top, &folder, &stem, text.as_bytes())?,
     };
-    let entry = Entry { label: page.label.clone(), path, hash: new_hash, picture, picture_hash: hash(&bytes) };
+    let entry = Entry { label: page.label.clone(), path, hash: new_hash, pictures: stored, picture: String::new(), picture_hash: String::new() };
     match &old {
         Some(old) => {
             report.updated += 1;
             if old.path != entry.path {
                 remove(top, &old.path, &old.hash)?;
             }
-            if old.picture != entry.picture {
-                remove(top, &old.picture, &old.picture_hash)?;
+            let first = Some((&old.picture, &old.picture_hash)).filter(|p| !p.0.is_empty());
+            for (name, hash) in old.pictures.iter().map(|(n, h)| (n, h)).chain(first) {
+                if !entry.pictures.iter().any(|p| p.0 == *name) {
+                    remove(top, name, hash)?;
+                }
             }
         }
         None => report.written += 1,
@@ -403,6 +441,9 @@ mod tests {
             created: "2026-12-27T14:33:00".into(),
             picture: "0123456789abcdef".into(),
             waiting: false,
+            typed: false,
+            files: Vec::new(),
+            ink: None,
         };
         assert_eq!(
             note(&page).unwrap(),
