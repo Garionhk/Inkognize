@@ -53,7 +53,10 @@ const MIN_SECOND: usize = 16;
 const MAX_UPLOAD: usize = 400 * 1024 * 1024;
 
 pub struct App {
-    dir: PathBuf,
+    pub dir: PathBuf,
+    /// Different at every start, so that a second start recognizes this one.
+    run: String,
+    quit: tokio::sync::Notify,
     config: Config,
     vault: RwLock<Option<Arc<Vault>>>,
     /// The last vault. It stays open after locking until a running job ends.
@@ -105,7 +108,27 @@ type Shared = State<Arc<App>>;
 
 impl App {
     pub fn new(dir: PathBuf, config: Config) -> Arc<Self> {
-        Arc::new(Self { dir, config, vault: RwLock::default(), closing: Mutex::default(), sessions: Mutex::default(), login: Mutex::default(), backup: Mutex::default(), easel: Mutex::default() })
+        Arc::new(Self { dir, run: hex(&random::<16>()), quit: tokio::sync::Notify::new(), config, vault: RwLock::default(), closing: Mutex::default(), sessions: Mutex::default(), login: Mutex::default(), backup: Mutex::default(), easel: Mutex::default() })
+    }
+
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
+    /// Waits until the user closes the app in the browser.
+    pub async fn quit_asked(&self) {
+        self.quit.notified().await;
+    }
+
+    /// Lock, and leave the database as one complete file.
+    pub fn close(&self) {
+        let vault = self.current().or_else(|| self.closing.lock().unwrap().upgrade());
+        self.lock();
+        if let Some(vault) = vault
+            && let Err(e) = vault.settle()
+        {
+            eprintln!("closing: {e}");
+        }
     }
 
     fn vault_path(&self) -> PathBuf {
@@ -361,6 +384,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/unlock", post(unlock))
         .route("/api/recover", post(recover))
         .route("/api/lock", post(lock))
+        .route("/api/quit", post(quit))
         .route("/api/password", post(change_password))
         .route("/api/second", post(change_second))
         .route("/api/notebooks", get(notebooks).post(add_notebook))
@@ -491,6 +515,7 @@ async fn state(State(app): Shared, headers: HeaderMap) -> Result<Json<Value>> {
     let ready = app.vault_path().exists();
     out["ready"] = ready.into();
     out["recovery"] = json!(if ready { load_vault_file(&app)?.recovery() } else { Recovery::None });
+    out["run"] = app.run.as_str().into();
     out["normal"] = app.config.normal_security.into();
     out["open"] = out.get("waiting").is_some().into();
     Ok(Json(out))
@@ -650,6 +675,12 @@ async fn change_second(State(app): Shared, _open: Open, Json(body): Json<Passwor
 
 async fn lock(State(app): Shared, _open: Open) -> Json<Value> {
     app.lock();
+    Json(json!({}))
+}
+
+/// Stop the program. The answer still goes out.
+async fn quit(State(app): Shared, _open: Open) -> Json<Value> {
+    app.quit.notify_one();
     Json(json!({}))
 }
 

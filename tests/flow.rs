@@ -26,6 +26,23 @@ use inkognize::{
 
 struct Folder(PathBuf);
 
+#[test]
+fn a_closed_vault_is_one_file_that_can_move() {
+    let old = Folder::new();
+    let vault = old.vault();
+    vault.set_setting("trash_days", "7").unwrap();
+    vault.settle().unwrap();
+    // Even if the program is cut off now, nothing is left in the second file.
+    assert_eq!(fs::metadata(old.0.join("inkognize.db-wal")).unwrap().len(), 0);
+    drop(vault);
+    let new = Folder::new();
+    for name in ["vault.json", "inkognize.db"] {
+        fs::copy(old.0.join(name), new.0.join(name)).unwrap();
+    }
+    let keys = VaultFile::load(&new.0.join("vault.json")).unwrap().unlock("correct horse").unwrap();
+    assert_eq!(Vault::open(&new.0, keys).unwrap().setting("trash_days", "").unwrap(), "7");
+}
+
 impl Folder {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("inkognize-test-{}", hex(&random::<8>())));

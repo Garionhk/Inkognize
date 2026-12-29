@@ -7,7 +7,14 @@ use std::{
 };
 
 use axum_server::{Handle, tls_rustls::RustlsConfig};
-use inkognize::{backup, config::Config, probe, reader::Ollama, start, tls, web, worker};
+use inkognize::{
+    backup,
+    config::Config,
+    probe,
+    reader::Ollama,
+    start::{self, Running},
+    tls, web, worker,
+};
 
 const HELP: &str = "\
 Inkognize: files photographed notebook pages in the right notebook.
@@ -61,7 +68,7 @@ fn main() -> ExitCode {
             start::write_config(&path);
             path
         });
-        app(data, &config, option("--listen"), option("--https"), !args.iter().any(|a| a == "--no-browser"))
+        app(data, &home, &config, option("--listen"), option("--https"), !args.iter().any(|a| a == "--no-browser"))
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -73,21 +80,31 @@ fn main() -> ExitCode {
     }
 }
 
-fn app(data: PathBuf, config: &Path, listen: Option<String>, https: Option<String>, browser: bool) -> Result<(), String> {
-    let config = Config::load(config)?;
+fn app(data: PathBuf, home: &Path, config: &Path, listen: Option<String>, https: Option<String>, browser: bool) -> Result<(), String> {
+    let mut config = Config::load(config)?;
+    // A folder without a drive is next to the program, also after a move.
+    config.backup_folder = config.backup_folder.map(|folder| home.join(folder));
     let simple = listen.is_none();
     let listen = listen.unwrap_or_else(|| "127.0.0.1:7420".into());
     let url = format!("http://{listen}");
     let bound = match bind(&listen) {
         Ok(bound) => bound,
-        Err(_) if simple && start::is_running(&url) => {
-            println!("Inkognize is already running at {url}");
-            if browser {
-                start::open_browser(&url);
-            }
-            return Ok(());
+        Err(e) => {
+            return match if simple { start::running(&url, &data) } else { Running::No } {
+                Running::Here => {
+                    println!("Inkognize is already running at {url}");
+                    if browser {
+                        start::open_browser(&url);
+                    }
+                    Ok(())
+                }
+                Running::Elsewhere => Err(format!(
+                    "Another Inkognize is open on this computer, with the notes of a different folder.\nClose it first, then start this one again. The notes of this one are in {}",
+                    data.display()
+                )),
+                Running::No => Err(e),
+            };
         }
-        Err(e) => return Err(e),
     };
     let https = https.or_else(|| (simple && config.other_devices).then(|| "0.0.0.0:7443".into()));
     serve(data, config, bound, https, simple && browser)
@@ -96,6 +113,10 @@ fn app(data: PathBuf, config: &Path, listen: Option<String>, https: Option<Strin
 #[tokio::main]
 async fn serve(data: PathBuf, config: Config, (listener, address): (TcpListener, SocketAddr), https: Option<String>, browser: bool) -> Result<(), String> {
     // Everything that can fail comes before the first message.
+    let normal = config.normal_security;
+    let app = web::App::new(data.clone(), config);
+    // Before the certificate, which is written to the same folder.
+    start::claim(&data, app.run())?;
     let secure = match https {
         Some(https) => {
             let (listener, address) = bind(&https)?;
@@ -107,8 +128,6 @@ async fn serve(data: PathBuf, config: Config, (listener, address): (TcpListener,
         None => None,
     };
 
-    let normal = config.normal_security;
-    let app = web::App::new(data, config);
     for run in [web::run_cleaner, web::run_reader] {
         let app = Arc::clone(&app);
         std::thread::spawn(move || run(&app));
@@ -116,10 +135,22 @@ async fn serve(data: PathBuf, config: Config, (listener, address): (TcpListener,
 
     let handle = Handle::new();
     tokio::spawn({
-        let handle = handle.clone();
+        let (handle, app) = (handle.clone(), Arc::clone(&app));
         async move {
-            let _ = tokio::signal::ctrl_c().await;
-            handle.graceful_shutdown(Some(Duration::from_secs(5)));
+            tokio::select! {
+                () = asked_to_stop() => {}
+                () = app.quit_asked() => {}
+            }
+            // Windows allows five seconds after its window was closed.
+            let close = tokio::task::spawn_blocking(move || {
+                app.close();
+                start::unclaim(&data);
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(3), close).await;
+            handle.graceful_shutdown(Some(Duration::from_millis(700)));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Whatever still runs starts again next time.
+            std::process::exit(0);
         }
     });
 
@@ -127,7 +158,8 @@ async fn serve(data: PathBuf, config: Config, (listener, address): (TcpListener,
         println!("TESTING: password rules, waits and the automatic lock are off. See config.txt");
     }
     println!("Inkognize is running at http://{address}");
-    println!("  Keep this window open. Close it to stop.");
+    println!("  The notes are in {}", std::path::absolute(&app.dir).unwrap_or(app.dir.clone()).display());
+    println!("  Keep this window open. Close it to stop, also before removing a thumb drive.");
     if browser {
         // The port is open already, so the browser at most waits a moment.
         start::open_browser(&format!("http://{address}"));
@@ -152,6 +184,35 @@ async fn serve(data: PathBuf, config: Config, (listener, address): (TcpListener,
         .handle(handle)
         .serve(web::https_router(app).into_make_service());
     tokio::try_join!(plain, encrypted).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Ctrl+C, or the window was closed.
+async fn asked_to_stop() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
+        if let (Ok(mut close), Ok(mut shutdown)) = (ctrl_close(), ctrl_shutdown()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = close.recv() => {}
+                _ = shutdown.recv() => {}
+            }
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut hangup), Ok(mut end)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = hangup.recv() => {}
+                _ = end.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn bind(address: &str) -> Result<(TcpListener, SocketAddr), String> {

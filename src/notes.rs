@@ -21,7 +21,7 @@ use crate::{
     decide::NotebookId,
     export::{self, Page},
     markdown::map_pictures,
-    store::Vault,
+    store::{Vault, drive_of},
 };
 
 /// Everything is written below this folder of a vault.
@@ -36,19 +36,32 @@ pub struct Target {
     pub notebooks: Vec<NotebookId>,
     /// Write changes regularly, without being asked.
     pub auto: bool,
+    /// The drive that the app itself was on, when the folder was chosen.
+    pub drive: String,
 }
 
 impl Target {
     pub fn load(vault: &Vault) -> Result<Self> {
-        Ok(serde_json::from_str(&vault.setting("notes_to", "{}")?)?)
+        let mut target: Self = serde_json::from_str(&vault.setting("notes_to", "{}")?)?;
+        if let Some(moved) = moved(&target.folder, &target.drive, &vault.drive()).filter(|f| Path::new(f).is_dir()) {
+            target.folder = moved;
+        }
+        Ok(target)
     }
 
-    pub fn save(&self, vault: &Vault) -> Result<()> {
+    pub fn save(&mut self, vault: &Vault) -> Result<()> {
         if !self.folder.is_empty() {
             open_folder(&self.folder)?;
         }
+        self.drive = vault.drive();
         vault.set_setting("notes_to", &serde_json::to_string(self)?)
     }
+}
+
+/// The same folder, after the drive that it shares with the app got another letter.
+fn moved(folder: &str, before: &str, now: &str) -> Option<String> {
+    let same = !before.is_empty() && !now.is_empty() && before != now && drive_of(folder)?.eq_ignore_ascii_case(before);
+    same.then(|| format!("{now}{}", &folder[2..]))
 }
 
 fn open_folder(folder: &str) -> Result<PathBuf> {
@@ -422,6 +435,15 @@ fn vaults_in(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::digest::Digest;
+
+    #[test]
+    fn a_folder_on_the_same_thumb_drive_is_found_again() {
+        assert_eq!(moved(r"e:\Notes\筆記", "E:", "F:").as_deref(), Some(r"F:\Notes\筆記"));
+        assert_eq!(moved(r"E:\Notes", "E:", "E:"), None);
+        assert_eq!(moved(r"C:\Notes", "E:", "F:"), None);
+        assert_eq!(moved("/Volumes/Stick/Notes", "", ""), None);
+        assert_eq!(moved(r"E:\Notes", "", "F:"), None);
+    }
 
     #[test]
     fn a_note_has_everything_another_program_needs() {

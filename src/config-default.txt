@@ -12,5 +12,6 @@ normal_security = true
 other_devices = true
 
 # Where backups go. Another drive is best, for example E:\Inkognize backups
-# Empty = the folder "backups" next to the program.
+# Empty = the folder "backups" next to the program. A name without a drive is
+# also next to the program, and moves with it.
 backup_folder =

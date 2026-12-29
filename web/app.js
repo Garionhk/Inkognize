@@ -188,9 +188,9 @@ const layoutChoice = (place, redraw) => segments(t("layout"), [["list", t("as_li
   (value) => { like(`layout-${place}`, value); redraw(); });
 
 /** Opening a page from this list lets the user go on to the next one in it. */
-function follow(box, ids) {
+function follow(box, ids, search = () => null) {
   box.addEventListener("click", (e) => {
-    if (!e.defaultPrevented && e.target.closest('a[href^="#/page/"]')) trail = { ids: ids(), from: location.hash || "#/notebooks" };
+    if (!e.defaultPrevented && e.target.closest('a[href^="#/page/"]')) trail = { ids: ids(), from: location.hash || "#/notebooks", search: search() };
   });
   return box;
 }
@@ -268,7 +268,7 @@ let batch = null; // Notebook being captured, or null.
 let spread = localStorage.getItem("spread") === "1";
 let refresh = null; // Updates the current screen, if it can.
 let turnPages = null; // Goes to the next page (1) or the one before (-1), on the screen with one page.
-let trail = null; // The list a page was opened from: its pages in order, and its address.
+let trail = null; // The list a page was opened from: its pages in order, its address, and what was searched for.
 let unsaved = null; // The address of a screen with words that are not saved yet.
 let held = null; // A screen with such words, while the app is locked.
 let screenWords = null; // Takes the words from the search box at the top, on the screen with the days.
@@ -276,7 +276,7 @@ let screenWords = null; // Takes the words from the search box at the top, on th
 async function loadState(options) {
   try {
     const fresh = await api("GET", "state", null, options);
-    Object.assign(state, { problem: null, next_try: null, waiting: 0, failed: 0, reading: 0, reading_seconds: 0, again: 0 }, fresh, { online: true, misses: 0 });
+    Object.assign(state, { problem: null, next_try: null, waiting: 0, failed: 0, reading: 0, reading_seconds: 0, again: 0 }, fresh, { online: true, misses: 0, quit: state.quit === fresh.run && state.quit });
   } catch {
     // One lost answer is no reason to take the user away from a page.
     state.misses++;
@@ -452,6 +452,8 @@ function serverOff() {
     await tick();
     if (!state.online) toast(t("server_still_off"));
   });
+  if (state.quit) return gate(t("quit_done"), null, h("p", { role: "status" }, t("quit_done_sub")),
+    h("form", { onsubmit: again }, h("button", {}, t("try_again"))));
   return gate(t("unlock_title"), null, h("div", { class: "notice", role: "alert" }, h("p", { class: "bad" }, t("server_off")), h("p", {}, t("server_off_sub"))),
     h("form", { onsubmit: again }, field(t("password"), h("input", { type: "password", disabled: true })), h("button", { class: "primary" }, t("try_again"))),
     state.lost > 0 && h("p", { class: "bad" }, t(state.lost === 1 ? "lost_1" : "lost_n", { n: state.lost })));
@@ -588,6 +590,7 @@ async function capture() {
     const box = dialog(t("batch_title"), h("p", {}, t("batch_help")), h("button", { class: "row", onclick: () => pick(null) }, t("any_notebook")), covers(active(), pick));
   };
   const top = h("header", { class: "banner" });
+  keepTitleFitting(top);
   const low = h("img", { class: "banner-art", alt: "" });
   const drawBook = () => {
     const art = batch ? artOf(batch) : { ...ART[0], wide: `/art/${ART[0].name}-wide.webp` };
@@ -599,6 +602,7 @@ async function capture() {
       h("a", { class: "round", href: batch ? `#/notebook/${batch.id}` : "#/notebooks", "aria-label": t("close_camera") }, icon("close")),
       h("h1", { class: "plate" }, batch ? batch.title || batch.code : t("any_notebook")),
       h("button", { class: "round", "aria-label": t("choose_notebook"), title: t("choose_notebook"), onclick: chooseBook }, icon("more")));
+    fitTitle(top);
   };
 
   // The photo that was made last, and what became of it.
@@ -868,6 +872,12 @@ function artOf(n) {
   return look;
 }
 const colors = ({ title, banner, band, tab }) => ({ title, banner, band, tab });
+/** The notebook of a page with its color, and the page number. */
+function bookTag(p) {
+  const n = state.notebooks.find((n) => n.code === p.code);
+  if (!n) return tag(pageLabel(p), p.check ? "unsure" : "");
+  return look(h("span", { class: `book-tag ${p.check ? "unsure" : ""}`, title: pageLabel(p) }, h("b", {}, n.title || n.code), p.number && h("span", {}, t("page_at", { n: numberOf(p) }))), colors(artOf(n)));
+}
 const countPages = (n) => t(n === 1 ? "page_1" : "pages_n", { n });
 
 function cover(n) {
@@ -882,18 +892,52 @@ function covers(list, choose) {
 }
 
 /** An open notebook: its picture above and below, a left and a right page, and the other notebooks as tabs. */
+/** Make the letters of a long title smaller, first on one line and then on two. The buttons beside it stay free. */
+function fitTitle(frame) {
+  const plate = frame.querySelector(".plate");
+  const words = plate?.querySelector("a") ?? plate;
+  if (!plate?.offsetWidth) return;
+  const chips = frame.querySelector(".chips");
+  const beside = chips?.offsetWidth && getComputedStyle(chips).position === "absolute";
+  plate.style.maxWidth = beside ? `${Math.max(160, chips.getBoundingClientRect().left - plate.getBoundingClientRect().left - 24)}px` : "";
+  plate.style.fontSize = "";
+  const full = parseFloat(getComputedStyle(plate).fontSize);
+  // Words are only broken when nothing else helps.
+  words.style.overflowWrap = "normal";
+  const fits = (lines, size) => {
+    words.style.webkitLineClamp = String(lines);
+    plate.style.fontSize = `${size}px`;
+    return words.scrollHeight <= words.clientHeight + 1 && words.scrollWidth <= words.clientWidth + 1;
+  };
+  for (let size = full; size >= 20; size--) if (fits(1, size)) return;
+  for (let size = Math.min(full, 26); size >= 14; size--) if (fits(2, size)) return;
+  words.style.overflowWrap = "";
+}
+
+function keepTitleFitting(frame) {
+  const watch = new ResizeObserver(() => fitTitle(frame));
+  watch.observe(frame);
+  const chips = frame.querySelector(".chips");
+  if (chips) watch.observe(chips);
+}
+
+const bookTabs = (books, n) => h("nav", { class: "tabs", "aria-label": t("notebooks") }, books.slice(0, 10).map((other) =>
+  look(h("a", { href: `#/notebook/${other.id}`, "aria-current": other.id === n?.id ? "true" : null }, h("span", {}, other.title || other.code)), colors(artOf(other)))));
+
 function book(n, chips, left, right, extra = "") {
   const art = n && artOf(n);
   const picture = () => h("img", { class: "banner-art", src: art.wide, alt: "" });
   const frame = h("div", { class: "frame" },
-    n && h("header", { class: "banner" }, picture(), h("h1", { class: "plate" }, h("a", { href: `#/notebook/${n.id}` }, n.title || n.code)),
+    n && h("header", { class: "banner" }, picture(), h("h1", { class: "plate" }, h("a", { href: `#/notebook/${n.id}`, title: n.title || n.code }, n.title || n.code)),
       h("a", { class: "round phone", href: "#/notebooks", "aria-label": t("notebooks") }, icon("back")), moreButton()),
     n && chips.some(Boolean) && h("div", { class: "chips for-menu" }, chips),
     h("div", { class: "leaves" }, h("div", { class: "leaf left" }, left), h("div", { class: "leaf right" }, right)),
     n && h("div", { class: "banner low", "aria-hidden": "true" }, picture()));
-  if (n) look(frame, colors(art));
-  const tabs = n && active().length > 1 && h("nav", { class: "tabs", "aria-label": t("notebooks") }, active().slice(0, 10).map((other) =>
-    look(h("a", { href: `#/notebook/${other.id}`, "aria-current": other.id === n.id ? "true" : null }, h("span", {}, other.title || other.code)), colors(artOf(other)))));
+  if (n) {
+    look(frame, colors(art));
+    keepTitleFitting(frame);
+  }
+  const tabs = n && active().length > 1 && bookTabs(active(), n);
   return h("section", { class: `book ${extra}`, "data-wide": "1" }, frame, tabs);
 }
 
@@ -1409,11 +1453,10 @@ function spanOfDays(from, to) {
 function entry(p, { time, date, book } = {}) {
   const opening = openingOf(p);
   const made = new Date(p.created * 1000);
-  const n = book && state.notebooks.find((n) => n.code === p.code);
   const facts = [
     time && made.toLocaleTimeString(language(), { hour: "2-digit", minute: "2-digit" }),
     date && made.toLocaleDateString(language(), { weekday: "short", day: "numeric", month: "short", year: "numeric" }),
-    n && (n.title || n.code), !p.code && t("not_filed"),
+    !p.code && t("not_filed"),
   ].filter(Boolean).join(" · ");
   const hits = p.parts.some(([, hit]) => hit);
   return h("a", { class: "entry", href: `#/page/${p.id}`, "data-id": String(p.id) },
@@ -1423,7 +1466,7 @@ function entry(p, { time, date, book } = {}) {
       hits ? h("p", {}, p.parts.map(([text, hit]) => (hit ? h("mark", {}, text) : text))) : p.summary && h("p", { class: "sum" }, p.summary),
       p.todos.length > 0 && h("ul", { class: "todos" }, p.todos.slice(0, 4).map((x) => h("li", {}, x))),
       p.near && h("small", {}, t("near"))),
-    p.code && (p.about || opening) && tag(pageLabel(p), p.check ? "unsure" : ""));
+    p.code && (book ? bookTag(p) : (p.about || opening) && tag(pageLabel(p), p.check ? "unsure" : "")));
 }
 
 /** A calendar, dates and words on one side, and the pages that fit on the other. */
@@ -1436,8 +1479,8 @@ function finder(id) {
   const to = h("input", { type: "date" });
   const todos = h("input", { type: "checkbox", checked: st.todos });
   const calendar = h("div", { class: "calendar" });
-  let pages = [], redraw = () => {};
-  const list = follow(h("div", { class: "found" }), () => pages.map((p) => p.id));
+  let pages = [], redraw = () => {}, search = null;
+  const list = follow(h("div", { class: "found" }), () => pages.map((p) => p.id), () => search);
 
   // How to show the pages: in which order, and as thumbnails or a list.
   const place = id ? "notebook" : "days";
@@ -1597,6 +1640,7 @@ function finder(id) {
     });
     if (mine !== asked) return; // A newer search is on its way.
     pages = found.pages;
+    search = want.rest ? { words: want.rest, pages, total: found.total } : null;
     redraw = () => draw(want, found);
     redraw();
   });
@@ -1841,6 +1885,70 @@ function enlarge(ids, id) {
   draw();
 }
 
+/** Marks the words in a note without changing it. Returns the first place. */
+function markWords(box, words) {
+  if (!globalThis.CSS?.highlights) return null;
+  CSS.highlights.delete("found");
+  const wanted = [...new Set(words.toLowerCase().split(/\s+/).filter(Boolean))];
+  const ranges = [];
+  const texts = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const text = texts.currentNode.data.toLowerCase();
+    if (text.length !== texts.currentNode.data.length) continue;
+    for (const word of wanted) {
+      for (let at = text.indexOf(word); at >= 0; at = text.indexOf(word, at + word.length)) {
+        const range = new Range();
+        range.setStart(texts.currentNode, at);
+        range.setEnd(texts.currentNode, at + word.length);
+        ranges.push(range);
+      }
+    }
+  }
+  if (ranges.length) CSS.highlights.set("found", new Highlight(...ranges));
+  return ranges.reduce((first, r) => (!first || r.compareBoundaryPoints(Range.START_TO_START, first) < 0 ? r : first), null);
+}
+
+/** For a page that was opened from a search: all that was found, and the way to the next one. */
+function results(view, n, at, go) {
+  const { search, ids } = trail;
+  // Beside the page, only the notebooks in which something was found.
+  const codes = new Set(search.pages.map((p) => p.code));
+  view.querySelector(".tabs")?.remove();
+  view.append(bookTabs(state.notebooks.filter((b) => codes.has(b.code)), n));
+  const open = liked("results", wideScreen.matches ? "open" : "closed") === "open";
+  const step = (by, name) => h("button", { type: "button", disabled: !(at >= 0 && ids[at + by]), title: `${t(name)} (${by < 0 ? "←" : "→"})`, "aria-label": t(name), onclick: () => go(by) },
+    by < 0 && icon("back"), h("span", {}, t(by < 0 ? "previous" : "next")), by > 0 && icon("next"));
+  const list = h("ol", { class: "hits", hidden: !open, "aria-label": t("results") }, search.pages.map((p, i) => h("li", {},
+    h("a", { href: `#/page/${p.id}`, "aria-current": i === at ? "true" : null, onclick: (e) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+      e.preventDefault();
+      if (!wideScreen.matches) like("results", "closed"); // On a phone the list lies over the page.
+      if (i === at) return wideScreen.matches || toggle.click();
+      location.replace(`#/page/${p.id}`);
+    } }, h("b", {}, String(i + 1)),
+    h("div", {}, h("strong", {}, p.about || openingOf(p).split("\n")[0].slice(0, 70) || (p.code ? pageLabel(p) : t("not_filed"))),
+      p.parts.some(([, hit]) => hit) && h("p", {}, p.parts.map(([text, hit]) => (hit ? h("mark", {}, text) : text)))),
+    p.code && bookTag(p)))),
+    search.total > search.pages.length && h("li", { class: "muted" }, t("best_only", { n: search.pages.length, all: search.total })));
+  const here = () => {
+    const now = list.querySelector("[aria-current]");
+    if (now) list.scrollTop = now.offsetTop - (list.clientHeight - now.offsetHeight) / 2;
+  };
+  const toggle = h("button", { type: "button", "aria-expanded": String(open), "aria-label": t("results"), title: t("results"), onclick: () => {
+    list.hidden = !list.hidden;
+    toggle.setAttribute("aria-expanded", String(!list.hidden));
+    like("results", list.hidden ? "closed" : "open");
+    here();
+  } }, icon("list"), h("span", {}, t("results")));
+  const bar = h("nav", { class: "result-bar", "aria-label": t("results") }, toggle,
+    h("p", {}, h("q", {}, search.words), " ", h("span", {}, t("result_of", { n: at + 1, all: ids.length }))),
+    h("div", { class: "steps" }, step(-1, "result_before"), step(1, "result_after")));
+  view.querySelector(".leaves").before(bar);
+  if (wideScreen.matches) view.querySelector(".leaf.right").prepend(list);
+  else bar.append(list);
+  view.addEventListener("shown", here);
+}
+
 async function pageView(id) {
   const [p] = await Promise.all([api("GET", `versions/${id}`), loadNotebooks()]);
   const n = p.state === "filed" ? notebook(p.notebook) : null;
@@ -1895,8 +2003,9 @@ async function pageView(id) {
   picture.addEventListener("click", () => enlarge(ids.includes(id) ? ids : [id], id));
   const arrow = (step, name) => h("button", { class: `turn ${name}`, "aria-label": t(name), title: t(name), disabled: !(at >= 0 && ids[at + step]), onclick: () => go(step) }, icon(step < 0 ? "back" : "next"));
   const back = notebook(Number(/^#\/notebook\/(\d+)/.exec(from)?.[1]));
-  const pager = h("div", { class: "pager" }, h("a", { href: from }, icon("back"), back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/capture": "recent", "#/trash": "trash" }[from] ?? "notebooks")),
-    at >= 0 && ids.length > 1 && h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })), !p.trashed && p.state !== "review" && p.state !== "unsorted" && moreButton());
+  const searched = trail.search && at >= 0;
+  const pager = h("div", { class: "pager" }, h("a", { href: from }, icon("back"), searched ? t("back_to_results") : back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/capture": "recent", "#/trash": "trash" }[from] ?? "notebooks")),
+    !searched && at >= 0 && ids.length > 1 && h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })), !p.trashed && p.state !== "review" && p.state !== "unsorted" && moreButton());
 
   const text = writing(id, p.text, showLine);
   const filed = p.state === "filed";
@@ -1943,7 +2052,7 @@ async function pageView(id) {
     n && p.ready && h("button", { onclick: () => exportPages({ pages: [id] }, 1, pageLabel(p)) }, t("export"))],
     [pager, tabs, h("div", { class: "turning" }, picture, arrow(-1, "page_before"), arrow(1, "page_after"))],
     h("div", { class: "stack" },
-      h("div", { class: "about-page" }, filed ? tag(pageLabel(p)) : !asks && h("h1", {}, t(p.trashed ? "in_trash" : p.state === "pending" ? "processing" : p.state === "review" ? "review" : p.state === "discarded" ? "hidden_duplicate" : "q_unsorted")),
+      h("div", { class: "about-page" }, filed ? bookTag(p) : !asks && h("h1", {}, t(p.trashed ? "in_trash" : p.state === "pending" ? "processing" : p.state === "review" ? "review" : p.state === "discarded" ? "hidden_duplicate" : "q_unsorted")),
         h("p", { class: "muted" }, t(p.ink ? "drawn_on" : "photographed", { date }), p.trashed && wasAt(p) && ` · ${wasAt(p)}`)),
       incomplete(p) && h("div", { class: "notice stack" }, h("p", {}, t(`whole_${p.whole}`)), h("div", { class: "actions" },
         h("a", { class: "button", href: "#/capture" }, t("retake")),
@@ -1956,6 +2065,7 @@ async function pageView(id) {
       p.versions.length > 1 && [h("h2", {}, t("versions")), h("ul", { class: "reasons" }, p.versions.map((v, i) =>
         h("li", {}, h("a", { href: `#/page/${v.id}`, "aria-current": v.id === id ? "true" : null }, new Date(v.created * 1000).toLocaleString(language())), i === 0 && ` (${t("current")})`)))]), "page");
   swipes(view, go);
+  if (searched) results(view, n, at, go);
   view.addEventListener("shown", () => {
     turnPages = go;
     text.start();
@@ -2184,12 +2294,13 @@ async function noteView(p, n, ids, from) {
       h("button", { onclick: () => chooseNotebook(id, null, again) }, t(n ? "move" : "choose_notebook")),
       h("button", { onclick: () => exportPages({ pages: [id] }, 1, n ? pageLabel(p) : "note") }, t("export")),
       deleteButton(`versions/${id}`, async () => { trail = null; location.replace(n ? `#/notebook/${n.id}` : "#/review"); await tick(); }, "delete_note"));
+  const searched = trail.search && at >= 0;
   const imported = p.reasons?.map((r) => ({ imported: "md", imported_keep: "json" })[r.key]).find(Boolean);
   const view = book(p.trashed ? null : n, [], [
-    h("div", { class: "pager" }, h("a", { href: from }, icon("back"), back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/trash": "trash" }[from] ?? "notebooks")),
-      at >= 0 && ids.length > 1 && [h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })), step(-1, "page_before"), step(1, "page_after")]), place],
+    h("div", { class: "pager" }, h("a", { href: from }, icon("back"), searched ? t("back_to_results") : back ? back.title || back.code : t({ "#/review": "sort", "#/days": "days", "#/trash": "trash" }[from] ?? "notebooks")),
+      !searched && at >= 0 && ids.length > 1 && [h("span", { class: "muted" }, t("place_of", { n: at + 1, all: ids.length })), step(-1, "page_before"), step(1, "page_after")]), place],
     h("div", { class: "stack" },
-      h("div", { class: "about-page" }, n ? tag(pageLabel(p)) : h("h1", {}, t(p.trashed ? "in_trash" : "q_unsorted")),
+      h("div", { class: "about-page" }, n ? bookTag(p) : h("h1", {}, t(p.trashed ? "in_trash" : "q_unsorted")),
         h("p", { class: "muted" }, t("written_on", { date: new Date(p.created * 1000).toLocaleString(language()) }), p.trashed && wasAt(p) && ` · ${wasAt(p)}`)),
       d.keywords.length > 0 && h("p", { class: "tags" }, d.keywords.map((k) => h("span", {}, `#${k}`))),
       d.todos.length > 0 && [h("h2", {}, t("d_todos")), h("ul", { class: "todos" }, d.todos.map((x) => h("li", {}, x)))],
@@ -2197,7 +2308,18 @@ async function noteView(p, n, ids, from) {
       imported && h("p", {}, h("a", { href: imageUrl(id, "original"), download: `${d.title.replace(/[\\/:*?"<>|]/g, "-") || "note"}.${imported}` }, t("original_file"))),
       p.versions.length > 1 && [h("h2", {}, t("versions")), h("ul", { class: "reasons" }, p.versions.map((v, i) =>
         h("li", {}, h("a", { href: `#/page/${v.id}`, "aria-current": v.id === id ? "true" : null }, new Date(v.created * 1000).toLocaleString(language())), i === 0 && ` (${t("current")})`)))]), "page typing");
-  view.addEventListener("shown", () => { turnPages = go; });
+  if (searched) results(view, n, at, go);
+  view.addEventListener("shown", () => {
+    turnPages = go;
+    // Also the words with a similar spelling, which the search has marked.
+    const similar = searched && trail.search.pages[at].parts.filter(([, hit]) => hit).map(([words]) => words);
+    const first = searched && markWords(paper, [trail.search.words, ...similar].join(" "));
+    // In a long note, the first of the words may be far below.
+    if (first) requestAnimationFrame(() => {
+      const { bottom } = first.getBoundingClientRect();
+      if (bottom > innerHeight - 90) window.scrollBy(0, bottom - innerHeight / 2);
+    });
+  });
   return view;
 }
 
@@ -2366,6 +2488,25 @@ function backups() {
   return box;
 }
 
+/** Closing the app in the browser, on the computer where it runs. */
+function closeApp() {
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) return null;
+  const quit = act(async () => {
+    if (!confirm(t("quit_sure"))) return;
+    state.quit = state.run;
+    await api("POST", "quit");
+    // The drive is only free once the program has ended.
+    for (let i = 0; i < 40 && state.online; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      state.misses = 2;
+      await loadState({ refresh: true });
+    }
+    if (state.online) return toast(t("quit_slow"));
+    await show();
+  });
+  return h("div", { class: "stack" }, h("h2", {}, t("quit")), h("p", {}, t("quit_help")), h("button", { onclick: quit }, t("quit")));
+}
+
 /** On a new installation: continue with the notes of an old one. */
 function restoreBackup() {
   const wait = h("p", { class: "muted", role: "status" });
@@ -2477,6 +2618,7 @@ async function settings() {
     h("div", { class: "stack" }, h("h2", {}, t("import")), h("p", {}, t("import_help")), h("a", { class: "button", href: "#/import" }, t("import_open_screen"))),
     obsidianSettings(),
     backups(),
+    closeApp(),
     h("form", { class: "stack", onsubmit: savePassword }, h("h2", {}, t("security")), h("p", {}, t("lock_help")),
       h("button", { type: "button", onclick: act(async () => { await api("POST", "lock"); state.open = false; show(); }) }, t("lock_now")),
       field(t("old_password"), secret("old", "current-password")), field(t("password_new"), secret("new", "new-password"), lengthHelp()),

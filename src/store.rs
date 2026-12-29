@@ -425,6 +425,12 @@ pub struct Rendered<'a> {
     pub look: PaperLook,
 }
 
+pub fn drive_of(path: &str) -> Option<&str> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let letter = path.starts_with(|c: char| c.is_ascii_alphabetic()) && path[1..].starts_with(':');
+    letter.then(|| &path[..2])
+}
+
 impl Vault {
     pub fn open(dir: &Path, keys: Keys) -> Result<Self> {
         let files = dir.join("files");
@@ -458,6 +464,17 @@ impl Vault {
         db.execute("UPDATE texts SET state = 'queued' WHERE state = 'running'", [])?;
         db.execute("UPDATE texts SET digest_tries = 0, digest_after = 0 WHERE digest IS NULL", [])?;
         Ok(Self { keys, db: Mutex::new(db), files, kept: Mutex::default(), learned: AtomicBool::new(true) })
+    }
+
+    /// Bring everything into the one database file, before the app ends.
+    pub fn settle(&self) -> Result<()> {
+        self.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// The drive of the notes in Windows, such as `E:`. A thumb drive gets another letter on another PC.
+    pub fn drive(&self) -> String {
+        std::path::absolute(&self.files).ok().and_then(|p| drive_of(&p.to_string_lossy()).map(str::to_uppercase)).unwrap_or_default()
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -1063,7 +1080,7 @@ impl Vault {
             }
             let digest: Digest = from_json(r.get(7)?)?.unwrap_or_default();
             label += &format!(" {} {}", title.as_deref().unwrap_or_default(), digest.words());
-            let Some((fit, parts)) = query.find(&text, &label) else { continue };
+            let Some((fit, parts)) = query.find(&text, &label, r.get(12)?) else { continue };
             // Pages that only fit by their notebook's name come last.
             let in_text = parts.iter().any(|p| p.1);
             found.push(((in_text, fit), json!({

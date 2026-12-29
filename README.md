@@ -29,8 +29,27 @@ one file: nothing to install and no other files needed, except
 [Ollama](https://ollama.com) with a vision model for reading (`ollama pull qwen2.5vl:7b`). It opens
 the browser at http://127.0.0.1:7420. Keep its window open; closing it stops the app.
 
-The notes go into `data` next to the program, with `config.txt` and `backups`. To move Inkognize,
-move the whole folder. `Inkognize.exe --help` lists options for other places and addresses.
+The notes go into `data` next to the program, with `config.txt` and `backups`. `Inkognize.exe --help`
+lists options for other places and addresses.
+
+## On a thumb drive
+
+Inkognize is portable: the folder with the program holds everything, and nothing is installed or
+kept on the computer, except choices such as the language in the browser.
+
+1. Close Inkognize, then copy the program, `data` and `config.txt` into one folder on the drive. Add
+   `backups` if you want those there too. Formats: NTFS for Windows only, exFAT for Windows, Mac and Linux.
+2. Start the program from the drive. Its window says which folder the notes are in.
+3. Before removing the drive: Settings → **Close Inkognize**, or close its window. Then eject it.
+
+- For a Mac or Linux, put that system's program, of the same version, into the same folder. All use the same `data`.
+- **Use one copy.** Two copies of `data` don't know about each other and can't be merged. When another
+  Inkognize is open on the computer, the one on the drive says so and does not start.
+- The programs for reading (Ollama) and for painting covers (ComfyUI) are not on the drive. Without them
+  everything else works, and new photos wait until a computer has them.
+- A drive gets lost easily. The notes are encrypted, so your password is all that protects them:
+  use a long one and `normal_security = true`. Backups you make are encrypted too. Keep one elsewhere.
+- Phones ask again whether to trust the address, since it is different on every computer.
 
 **On your phone, same network:** open the encrypted address that the window shows, such as
 `https://192.168.1.20:7443`. `other_devices = false` in `config.txt` turns it off.
@@ -113,8 +132,8 @@ password. Build it with `cargo build --release --bin inkognize-covers`.
 - When Ollama is closed or busy, everything waits and is tried again every 15 minutes. The app shows the
   time of the next try. "Try again now" or a new photo asks at once, and one answer starts the whole queue
 - Reading again for chosen pages, a notebook or everything, with the time it takes shown first
-- Search in English and Chinese, with small spelling differences allowed, by date and to-do. The lines
-  that fit are marked on the page
+- Search in English and Chinese, by date and to-do. Pages that were read from paper may differ by a
+  letter, typed notes must have the same word. Traditional and Simplified Chinese find each other. The lines that fit are marked on the page
 - Title, summary, keywords, names, dates and to-dos for every page. Your own version always stays
 - Suggestions for pages without a code: from the photo before or after, and from similar topics. They
   are never filed because of that alone. In a spread, the facing page also gives the page number

@@ -4,7 +4,7 @@
 //! thousands of pages, finds Chinese words of any length, and allows the small
 //! mistakes that reading handwriting causes.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 
 /// How well a page fits. Better ones are larger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,17 +32,21 @@ impl Query {
     }
 
     /// Search one page. `label` is its code and the notebook's title.
+    /// Typed text has no mistakes from reading, so its words must be `exact`.
     /// Returns the parts to show, or None if a word is missing.
-    pub fn find(&self, text: &str, label: &str) -> Option<(Fit, Vec<Part>)> {
+    pub fn find(&self, text: &str, label: &str, exact: bool) -> Option<(Fit, Vec<Part>)> {
         let page = Folded::new(text);
         let label = Folded::new(label);
         let mut fit = Fit::Exact;
         let mut hits: Vec<(usize, usize)> = Vec::new();
         for word in &self.0 {
-            let exact = page.exact(word);
-            if !exact.is_empty() {
-                hits.extend(exact);
+            let same = page.exact(word);
+            if !same.is_empty() {
+                hits.extend(same);
             } else if label.exact(word).is_empty() {
+                if exact {
+                    return None;
+                }
                 let near = page.near(word);
                 if near.is_empty() {
                     return None;
@@ -87,13 +91,46 @@ pub fn words(text: &str) -> HashSet<String> {
     out
 }
 
-/// Lower case, and full-width letters and digits as normal ones.
+/// The simplified form of Chinese characters from U+4E00 to U+9FFF. The file has the traditional ones and the usual
+/// variants, and after an empty line the simplified ones in the same order.
+static SIMPLIFIED: LazyLock<Vec<char>> = LazyLock::new(|| {
+    let mut out: Vec<char> = ('\u{4e00}'..='\u{9fff}').collect();
+    let file = include_str!("simplified.txt").replace('\r', "");
+    let (from, to) = file.split_once("\n\n").unwrap_or_default();
+    let letters = |text: &str| text.chars().filter(|c| *c != '\n').collect::<Vec<_>>();
+    for (from, to) in letters(from).into_iter().zip(letters(to)) {
+        out[from as usize - 0x4e00] = to;
+    }
+    out
+});
+
+/// Whether a Chinese character is not in the text, but its other form is: 书 for 書.
+pub fn only_other_form(c: char, text: &str) -> bool {
+    is_cjk(c) && !text.contains(c) && text.chars().any(|other| is_cjk(other) && fold(other) == fold(c))
+}
+
+/// Lower case, without accents, Chinese in its simplified form, and full-width letters and digits as normal ones.
 fn fold(c: char) -> char {
     let c = match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         c => c,
     };
-    c.to_lowercase().next().unwrap_or(c)
+    match c.to_lowercase().next().unwrap_or(c) {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+        'ì'..='ï' | 'ī' | 'į' => 'i',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ś' | 'š' => 's',
+        'ù'..='ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        c @ '\u{4e00}'..='\u{9fff}' => SIMPLIFIED[c as usize - 0x4e00],
+        c => c,
+    }
 }
 
 /// Written without spaces between words.
@@ -194,8 +231,9 @@ fn excerpt(text: &str, mut hits: Vec<(usize, usize)>) -> Vec<Part> {
     };
     let mut at = from;
     for (start, end) in hits {
-        let (start, end) = (start.max(at), end.min(to));
-        if start < end {
+        let start = start.max(at);
+        // Half a word at the end would look like a hit of its own.
+        if start < end && end <= to {
             push(at, start, false);
             push(start, end, true);
             at = end;
@@ -218,7 +256,7 @@ mod tests {
     const PAGE: &str = "Call the PRINTER about paper\nbudget: 1200 for March\n今日開會討論新\n產品，書架尺寸要再量一次";
 
     fn hits(query: &str) -> Option<(Fit, Vec<String>)> {
-        let (fit, parts) = Query::new(query).find(PAGE, "A01-12 Garden ideas")?;
+        let (fit, parts) = Query::new(query).find(PAGE, "A01-12 Garden ideas", false)?;
         Some((fit, parts.into_iter().filter(|p| p.1).map(|p| p.0).collect()))
     }
 
@@ -248,16 +286,41 @@ mod tests {
     }
 
     #[test]
+    fn typed_words_must_be_the_same() {
+        let typed = |query: &str, text: &str| Query::new(query).find(text, "Garden", true).map(|f| f.0);
+        assert_eq!(typed("pound", "Lost and found"), None);
+        assert_eq!(typed("書架尺村", "書架尺寸"), None);
+        assert_eq!(typed("pound", "Compound interest"), Some(Fit::Exact));
+        assert_eq!(typed("garden pound", "A POUND of flour"), Some(Fit::Exact));
+        assert_eq!(typed("cafe don't", "Café: don\u{2019}t forget"), Some(Fit::Exact));
+    }
+
+    #[test]
+    fn traditional_and_simplified_chinese_find_each_other() {
+        let marked = |query: &str, text: &str| {
+            let (_, parts) = Query::new(query).find(text, "", true)?;
+            Some(parts.into_iter().filter(|p| p.1).map(|p| p.0).collect::<Vec<_>>())
+        };
+        for (query, text) in [("雨傘", "今天买雨伞"), ("雨伞", "今日買雨傘"), ("头发", "頭髮"), ("裡面", "裏面"), ("台灣", "臺湾"), ("什么", "什麼"), ("綫", "線"), ("時鐘", "时锺")] {
+            // The page keeps its own characters.
+            let found = marked(query, text).unwrap_or_else(|| panic!("{query} in {text}"));
+            assert!(found.len() == 1 && text.contains(&found[0]), "{query} in {text}: {found:?}");
+        }
+        assert_eq!(marked("雨傘", "雨衣"), None);
+        assert_eq!(words("書架尺寸"), words("书架尺寸"));
+    }
+
+    #[test]
     fn code_and_title_count_without_a_mark_in_the_text() {
         assert_eq!(hits("a01-12"), found(Fit::Exact, &[]));
         assert_eq!(hits("garden march"), found(Fit::Exact, &["March"]));
-        assert_eq!(Query::new("a01").find("", "A01").unwrap().1, []);
+        assert_eq!(Query::new("a01").find("", "A01", false).unwrap().1, []);
     }
 
     #[test]
     fn a_long_page_is_cut_around_the_hit() {
         let text = format!("{}needle{}", "x ".repeat(200), " y".repeat(200));
-        let (_, parts) = Query::new("needle").find(&text, "").unwrap();
+        let (_, parts) = Query::new("needle").find(&text, "", false).unwrap();
         assert_eq!(parts.first().unwrap().0, "…");
         assert_eq!(parts.last().unwrap().0, "…");
         assert_eq!(parts[2], ("needle".into(), true));

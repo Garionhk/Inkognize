@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{code::PageCode, search::Query};
+use crate::{
+    code::PageCode,
+    search::{Query, only_other_form},
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,7 +41,7 @@ const SIMPLIFIED: &str = "们这为说时对过习问题开关买卖贵书话钱
 
 /// Whether a text uses a language or script that its page doesn't.
 fn is_translated(text: &str, page: &str) -> bool {
-    (has_chinese(text) && !has_chinese(page)) || text.chars().any(|c| SIMPLIFIED.contains(c) && !page.contains(c))
+    (has_chinese(text) && !has_chinese(page)) || text.chars().any(|c| SIMPLIFIED.contains(c) && !page.contains(c) || only_other_form(c, page))
 }
 
 /// Whether more of a text is Chinese than not, counting words.
@@ -55,7 +58,7 @@ impl Digest {
         for (list, most) in [(&mut self.keywords, 8), (&mut self.names, 12), (&mut self.dates, 12), (&mut self.todos, 20)] {
             list.retain(|item| {
                 let words = Query::new(item);
-                !words.is_empty() && words.find(page, "").is_some() && !is_translated(item, page)
+                !words.is_empty() && words.find(page, "", false).is_some() && !is_translated(item, page)
             });
             tidy(list, most);
         }

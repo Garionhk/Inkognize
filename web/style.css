@@ -44,6 +44,10 @@ section { display: grid; gap: 18px; }
 
 /* The boxed code, as written on paper */
 .tag { display: inline-block; padding: .2em .45em; border: 1px solid currentColor; background: var(--sheet); color: var(--ink); font-size: .88rem; line-height: 1.2; font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.book-tag { display: inline-grid; gap: 1px; max-width: 190px; padding: 5px 11px 6px; border-radius: 8px; background: var(--tab); color: #fff; font-size: .9rem; line-height: 1.25; }
+.book-tag b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: 500; overflow-wrap: anywhere; }
+.book-tag span { font-variant-numeric: tabular-nums; }
+.book-tag.unsure { outline: 2px dashed var(--seal); outline-offset: 2px; }
 .tag.unsure { border-style: dashed; color: var(--seal); }
 .tag.huge { font-size: 2.6rem; border-width: 3px; }
 
@@ -137,7 +141,10 @@ body.closed main { max-width: 520px; padding: 0; }
   .all .leaf.left { padding-bottom: 0; }
   .entry { grid-template: auto 1fr / 64px minmax(0, 1fr); row-gap: 6px; }
   .entry :is(img, .blank) { grid-row: 1 / 3; }
-  .entry .tag { grid-column: 2; justify-self: start; align-self: start; }
+  .entry :is(.tag, .book-tag) { grid-column: 2; justify-self: start; align-self: start; }
+  .entry .book-tag { display: inline-flex; gap: 8px; max-width: 100%; padding: 3px 10px 4px; }
+  .entry .book-tag b { display: block; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+  .entry .book-tag span { flex: none; }
   .head h1 { font-size: 1.8rem; }
   .head .add { width: 44px; padding: 0; border-radius: 50%; }
   .add span { display: none; }
@@ -184,7 +191,7 @@ body.closed main { max-width: 520px; padding: 0; }
 .finder { position: relative; display: flex; flex-direction: column; min-width: 0; background: var(--sheet); border-radius: 6px 18px 18px 6px; overflow: hidden; align-self: start; box-shadow: 0 16px 36px var(--lift); }
 .finder .banner { flex: none; display: flex; justify-content: space-between; gap: 14px; height: 104px; padding: 10px 14px; }
 .finder .plate { font-size: 1.35rem; line-height: 1.2; min-width: 0; margin: 0 5px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-.finder .banner .round, .finder .banner .round:hover { position: relative; flex: none; background: var(--sheet); color: var(--ink); }
+.finder .banner .round, .finder .banner .round:hover { position: relative; z-index: 1; flex: none; background: var(--sheet); color: var(--ink); }
 .finder .banner .round.none { visibility: hidden; }
 .finder .round .icon path:only-child { stroke-width: 2.2; }
 .desk { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 14px; background: repeating-linear-gradient(transparent 0 27px, var(--rule) 27px 28px) 0 8px var(--sheet); }
@@ -333,6 +340,36 @@ a[data-id][aria-pressed=true]::after { content: "✓"; display: grid; place-item
 
 /* Search */
 mark { background: light-dark(#ffe28a, #6b5310); color: inherit; border-radius: 2px; }
+::highlight(found) { background-color: light-dark(#ffe28a, #6b5310); }
+
+/* A page that was opened from a search. */
+.result-bar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px var(--edge); background: var(--sheet); border-bottom: 1px solid var(--line); }
+.result-bar button { min-height: 40px; padding: 6px 12px; }
+.result-bar > p { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-bar q { font-weight: 500; }
+.result-bar p span { color: var(--soft); font-variant-numeric: tabular-nums; }
+.result-bar .steps { display: flex; gap: 8px; }
+.result-bar [aria-expanded="true"] { background: var(--ink); color: var(--sheet); }
+.hits { position: relative; max-height: min(46dvh, 460px); margin: 0 0 20px; padding: 0; overflow-y: auto; list-style: none; background: var(--sheet); border: 1px solid var(--line); border-radius: var(--round); overscroll-behavior: contain; }
+.hits[hidden] { display: none; }
+.hits a { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 4px 10px; align-items: baseline; padding: 8px 10px; border-bottom: 1px solid var(--line); text-decoration: none; }
+.hits a:hover { background: var(--tint); }
+.hits a[aria-current] { background: var(--tint); box-shadow: inset 4px 0 0 var(--seal); }
+.hits a > b { color: var(--soft); font-weight: 400; text-align: right; font-variant-numeric: tabular-nums; }
+.hits strong { font-weight: 500; overflow-wrap: anywhere; }
+.hits p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-width: none; margin: 0; overflow: hidden; color: var(--soft); font-size: .93rem; line-height: 1.4; overflow-wrap: anywhere; }
+.leaf.right .hits :is(p, .muted) { background: none; }
+.hits .book-tag { grid-column: 2; justify-self: start; display: flex; gap: 8px; max-width: 100%; padding: 2px 8px 3px; border-radius: 6px; font-size: .8rem; }
+.hits .book-tag b { display: block; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.hits .book-tag span { flex: none; }
+.hits .muted { color: var(--soft); }
+.hits li.muted { padding: 10px; }
+@media (max-width: 859px) {
+  .result-bar { gap: 8px; padding: 6px 12px; }
+  .result-bar > button span, .result-bar .steps span { display: none; }
+  .result-bar button { min-width: 44px; min-height: 44px; }
+  .hits { position: absolute; inset: 100% 0 auto; max-height: 60dvh; margin: 0; border-width: 0 0 1px; border-radius: 0; box-shadow: 0 16px 24px var(--lift); }
+}
 textarea { padding: 10px 13px; font: inherit; color: inherit; resize: vertical; }
 .writing { width: 100%; }
 .writing > * { width: 100%; }
@@ -531,17 +568,17 @@ dialog header { display: flex; justify-content: space-between; align-items: cent
   .last-day { box-shadow: 0 0 0 100vmax var(--sheet); clip-path: inset(0 -100vmax); }
   .last-day .entries { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 30px; }
   .last-day .entry { grid-template-columns: 124px minmax(0, 1fr); align-items: center; }
-  .last-day .entry .tag { grid-column: 2; grid-row: 2; justify-self: start; align-self: start; }
+  .last-day .entry :is(.tag, .book-tag) { grid-column: 2; grid-row: 2; justify-self: start; align-self: start; }
   .last-day .entry img, .last-day .entry .blank { grid-row: 1 / 3; }
   .last-day .entry > div { align-self: end; }
 
   .book { margin: 0; }
-  .frame { min-height: calc(100dvh - 118px); border: 9px solid var(--cover); border-radius: 20px; overflow: hidden; box-shadow: 0 16px 36px var(--lift); }
+  .frame { min-height: calc(100dvh - 118px); border: 9px solid var(--cover); border-radius: 20px; overflow: clip; box-shadow: 0 16px 36px var(--lift); }
   .banner { height: 112px; padding: 0 44px; justify-items: start; }
   .plate { max-width: 50%; font-size: 2.15rem; }
   .plate a { -webkit-line-clamp: 1; }
   .chips { position: absolute; top: 34px; right: 44px; padding: 0; }
-  .chips > * , .chips > *:hover { border-color: var(--banner); background: var(--banner); color: var(--title); }
+  .chips > *, .chips > a.button, .chips > *:hover { border-color: var(--banner); background: var(--banner); color: var(--title); }
   .leaves { flex: 1; display: grid; grid-template-columns: minmax(340px, 42fr) minmax(0, 58fr); }
   /* The dates take a third. One page and its writing share the space. */
   .typing .leaves { grid-template-columns: minmax(0, 64fr) minmax(280px, 36fr); }
@@ -565,7 +602,7 @@ dialog header { display: flex; justify-content: space-between; align-items: cent
   .day.long h3 b { font-size: 1.4rem; }
   .book:not(.all) .day { border: 0; }
   .book:not(.all) .entry { grid-template-columns: 160px minmax(0, 1fr); gap: 20px; }
-  .book:not(.all) .entry .tag { grid-column: 2; grid-row: 2; justify-self: start; align-self: start; }
+  .book:not(.all) .entry :is(.tag, .book-tag) { grid-column: 2; grid-row: 2; justify-self: start; align-self: start; }
   .book:not(.all) .entry :is(img, .blank) { grid-row: 1 / 3; }
   .book:not(.all) .entry { grid-template-rows: auto 1fr; row-gap: 8px; }
   .book:not(.all) .entry strong { font-size: 1.35rem; }
